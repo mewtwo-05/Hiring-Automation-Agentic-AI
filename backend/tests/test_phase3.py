@@ -4,6 +4,11 @@ from fastapi.testclient import TestClient
 from langgraph.checkpoint.memory import InMemorySaver
 
 from app.agents.jd_strategist import JDAgentOutput, JDStrategistAgent
+from app.agents.selection_offer import (
+    InterviewScheduleOutput,
+    SelectionOfferAgent,
+    ShortlistPlanOutput,
+)
 from app.agents.sourcing_triage import (
     CandidateRubricOutput,
     FunnelDiagnosisOutput,
@@ -62,11 +67,24 @@ def _make_phase3_service():
             "mock-groq",
         )
 
+    def _selection_llm(schema, system_prompt: str, user_prompt: str):
+        if schema is ShortlistPlanOutput:
+            return ShortlistPlanOutput(ranked_candidates=[], summary="Ranked by score."), "mock-gemini"
+        return (
+            InterviewScheduleOutput(
+                invite_subject="Interview Invite",
+                invite_body="Please join our interview.",
+                interviewer_brief="Assess core backend skills.",
+            ),
+            "mock-groq",
+        )
+
     service = HiringWorkflowService(
         repo=repo,
         checkpointer=InMemorySaver(),
         jd_agent=JDStrategistAgent(toolkit=toolkit, llm_caller=_jd_llm),
         sourcing_agent=SourcingTriageAgent(toolkit=toolkit, llm_caller=_sourcing_llm),
+        selection_agent=SelectionOfferAgent(toolkit=toolkit, llm_caller=_selection_llm),
     )
     return repo, toolkit, service, scoring_prompts
 
@@ -131,11 +149,11 @@ def test_phase3_low_pool_triggers_modify_repost_wait48_then_succeeds() -> None:
         ),
     )
 
-    # Expire 48h wait -> only 1 newly added candidate is scored -> 2 qualified >= 2 -> SHORTLISTING!
+    # Expire 48h wait -> only 1 newly added candidate is scored -> 2 qualified >= 2 -> SHORTLIST -> INTERVIEWING!
     cycle2 = service.fast_forward_timer(req_id)
     assert len(scoring_prompts) == 3  # Previous 2 were NOT re-scored
-    assert cycle2["requisition"]["status"] == RequisitionStatus.SHORTLISTING.value
-    assert cycle2["workflow"]["next_nodes"] == []
+    assert cycle2["requisition"]["status"] == RequisitionStatus.INTERVIEWING.value
+    assert cycle2["workflow"]["next_nodes"] == ["conduct_interview_gate"]
     assert cycle2["workflow"]["values"]["applicant_metrics"]["enough_qualified"] is True
 
 
@@ -186,10 +204,11 @@ def test_phase3_fastapi_apply_and_shortlist_handoff() -> None:
 
         ff = client.post(f"/api/workflows/{req_id}/timer/fast-forward")
         assert ff.status_code == 200
-        assert ff.json()["requisition"]["status"] == "SHORTLISTING"
+        assert ff.json()["requisition"]["status"] == "INTERVIEWING"
+        assert ff.json()["workflow"]["pending_interrupt"]["gate"] == "interview_decision"
 
         snap = client.get(f"/api/workflows/{req_id}").json()
         assert snap["funnel_metrics"]["qualified_applicants"] == 2
-        assert all(c["stage"] == "SCREENED" for c in snap["candidates"])
+        assert {c["stage"] for c in snap["candidates"]} == {"INTERVIEW_SCHEDULED", "SHORTLISTED"}
     finally:
         app.dependency_overrides.clear()

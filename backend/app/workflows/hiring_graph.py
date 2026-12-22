@@ -1,4 +1,4 @@
-"""LangGraph StateGraph implementing the stateful, HITL hiring workflow (Phases 2 & 3)."""
+"""LangGraph StateGraph implementing the full end-to-end stateful, HITL hiring workflow."""
 
 from datetime import datetime, timedelta, timezone
 from typing import Any
@@ -8,9 +8,14 @@ from langgraph.graph import END, START, StateGraph
 from langgraph.types import interrupt
 
 from app.agents.jd_strategist import JDStrategistAgent
-from app.agents.sourcing_triage import MAX_JD_MODIFICATIONS, SourcingTriageAgent
+from app.agents.selection_offer import MAX_NEGOTIATION_ROUNDS, SelectionOfferAgent, _clamp_salary
+from app.agents.sourcing_triage import (
+    MAX_JD_MODIFICATIONS,
+    QUALIFIED_SCORE_THRESHOLD,
+    SourcingTriageAgent,
+)
 from app.db.repository import HiringRepository
-from app.models.hiring import AuditEntry, HiringGraphState, RequisitionStatus
+from app.models.hiring import AuditEntry, CandidateStage, HiringGraphState, RequisitionStatus
 from app.tools.hiring_tools import HiringToolkit
 
 MAX_JD_REVISIONS = 3
@@ -23,10 +28,12 @@ def build_hiring_graph(
     checkpointer: BaseCheckpointSaver[Any],
     jd_agent: JDStrategistAgent | None = None,
     sourcing_agent: SourcingTriageAgent | None = None,
+    selection_agent: SelectionOfferAgent | None = None,
 ):
-    """Compile the hiring StateGraph with HITL interrupts, optimization loops, and durable timers."""
+    """Compile the end-to-end hiring StateGraph across all 4 workflow phases."""
     jd_strategist = jd_agent or JDStrategistAgent(toolkit=toolkit)
     triage_agent = sourcing_agent or SourcingTriageAgent(toolkit=toolkit)
+    selector = selection_agent or SelectionOfferAgent(toolkit=toolkit)
 
     def _run_escalation(
         req_id: str,
@@ -326,19 +333,327 @@ def build_hiring_graph(
             details={"max_modifications": MAX_JD_MODIFICATIONS, "metrics": metrics},
         )
 
-    def shortlist_handoff_node(state: HiringGraphState) -> dict[str, Any]:
+    def shortlist_node(state: HiringGraphState) -> dict[str, Any]:
         req_id = state["req_id"]
+        candidates = repo.list_candidates(req_id)
+        qualified = [
+            c
+            for c in candidates
+            if c.stage == CandidateStage.SCREENED and (c.rubric_score or 0) >= QUALIFIED_SCORE_THRESHOLD
+        ]
+        ordered_ids, _ = selector.rank_shortlist(req_id, state["hiring_request"], qualified)
         repo.update_requisition(req_id, status=RequisitionStatus.SHORTLISTING.value)
+        return {
+            "shortlisted_queue": ordered_ids,
+            "status": RequisitionStatus.SHORTLISTING.value,
+        }
+
+    def schedule_interview_node(state: HiringGraphState) -> dict[str, Any]:
+        req_id = state["req_id"]
+        queue = list(state.get("shortlisted_queue", []))
+        active_id = queue[0]
+        remaining = queue[1:]
+        cand = repo.get_candidate(active_id)
+        if not cand:
+            raise ValueError(f"Shortlisted candidate '{active_id}' not found")
+
+        slot = selector.schedule_candidate_interview(
+            req_id=req_id,
+            hiring_request=state["hiring_request"],
+            candidate=cand,
+            jd_draft=state.get("jd_draft") or {},
+        )
+        repo.update_requisition(req_id, status=RequisitionStatus.INTERVIEWING.value)
+        return {
+            "active_candidate_id": active_id,
+            "shortlisted_queue": remaining,
+            "interview_slot": slot,
+            "interview_feedback": None,
+            "selection_decision": None,
+            "offer_terms": None,
+            "offer_round": 0,
+            "offer_response": None,
+            "counter_salary": None,
+            "counter_offer_notes": None,
+            "renegotiate_approved": None,
+            "status": RequisitionStatus.INTERVIEWING.value,
+        }
+
+    def conduct_interview_gate_node(state: HiringGraphState) -> dict[str, Any]:
+        req_id = state["req_id"]
+        active_id = state.get("active_candidate_id") or ""
+        cand = repo.get_candidate(active_id)
+        decision = interrupt(
+            {
+                "gate": "interview_decision",
+                "req_id": req_id,
+                "candidate_id": active_id,
+                "candidate_name": cand.name if cand else "",
+                "rubric_score": cand.rubric_score if cand else None,
+                "interview_slot": state.get("interview_slot"),
+                "remaining_shortlisted": len(state.get("shortlisted_queue", [])),
+                "prompt": "Submit interview rubric feedback and select or reject candidate.",
+            }
+        )
+
+        if isinstance(decision, dict):
+            selected = bool(decision.get("selected", False))
+            feedback = str(decision.get("feedback", "")).strip()
+        else:
+            selected = bool(decision)
+            feedback = ""
+
+        outcome = "selected" if selected else "rejected"
+        repo.update_candidate(
+            active_id,
+            interview_feedback=feedback,
+            interview_decision=outcome,
+            stage=CandidateStage.SELECTED if selected else CandidateStage.INTERVIEWED,
+        )
         repo.add_audit_log(
             req_id,
             AuditEntry(
-                node="shortlist_handoff",
-                actor="system:orchestrator",
-                action="ready_for_shortlisting",
-                details={"metrics": state.get("applicant_metrics") or {}},
+                node="conduct_interview_gate",
+                actor="human:interview_panel",
+                action=f"interview_{outcome}",
+                details={"candidate_id": active_id, "feedback": feedback},
             ),
         )
-        return {"status": RequisitionStatus.SHORTLISTING.value}
+        return {
+            "selection_decision": outcome,
+            "interview_feedback": {"feedback": feedback, "selected": selected},
+        }
+
+    def regret_email_node(state: HiringGraphState) -> dict[str, Any]:
+        req_id = state["req_id"]
+        active_id = state.get("active_candidate_id") or ""
+        cand = repo.get_candidate(active_id)
+        if cand:
+            selector.send_personalized_regret(req_id, state["hiring_request"], cand)
+        return {"active_candidate_id": None}
+
+    def close_unfilled_node(state: HiringGraphState) -> dict[str, Any]:
+        req_id = state["req_id"]
+        repo.update_requisition(req_id, status=RequisitionStatus.CLOSED.value)
+        toolkit.send_notification(
+            req_id=req_id,
+            recipient=state["hiring_request"].get("hiring_manager_email", "manager@company.local"),
+            subject=f"[Closed - Unfilled] Shortlist Exhausted ({req_id})",
+            body="All shortlisted candidates have been evaluated without a hire. Requisition closed.",
+            channel="slack",
+        )
+        repo.add_audit_log(
+            req_id,
+            AuditEntry(
+                node="close_unfilled",
+                actor="system:orchestrator",
+                action="closed_pool_exhausted",
+                details={},
+            ),
+        )
+        return {"status": RequisitionStatus.CLOSED.value}
+
+    def send_offer_node(state: HiringGraphState) -> dict[str, Any]:
+        req_id = state["req_id"]
+        active_id = state.get("active_candidate_id") or ""
+        cand = repo.get_candidate(active_id)
+        if not cand:
+            raise ValueError(f"Selected candidate '{active_id}' not found")
+
+        next_round = int(state.get("offer_round", 0)) + 1
+        approved_terms = state.get("offer_terms") if state.get("renegotiate_approved") else None
+        offer = selector.draft_and_send_offer(
+            req_id=req_id,
+            hiring_request=state["hiring_request"],
+            candidate=cand,
+            offer_round=next_round,
+            approved_terms=approved_terms,
+        )
+        repo.update_requisition(req_id, status=RequisitionStatus.OFFER_SENT.value)
+        return {
+            "offer_terms": offer.model_dump(),
+            "offer_round": next_round,
+            "offer_response": None,
+            "renegotiate_approved": None,
+            "status": RequisitionStatus.OFFER_SENT.value,
+        }
+
+    def offer_response_gate_node(state: HiringGraphState) -> dict[str, Any]:
+        req_id = state["req_id"]
+        active_id = state.get("active_candidate_id") or ""
+        offer_round = int(state.get("offer_round", 1))
+        decision = interrupt(
+            {
+                "gate": "offer_response",
+                "req_id": req_id,
+                "candidate_id": active_id,
+                "offer_terms": state.get("offer_terms") or {},
+                "offer_round": offer_round,
+                "negotiation_rounds_used": max(0, offer_round - 1),
+                "max_negotiation_rounds": MAX_NEGOTIATION_ROUNDS,
+                "prompt": "Candidate response: accepted, renegotiate (with counter_salary), or declined.",
+            }
+        )
+
+        if isinstance(decision, dict):
+            response = str(decision.get("response", "declined")).lower()
+            counter_salary = decision.get("counter_salary")
+            notes = str(decision.get("notes", "")).strip()
+        else:
+            response = "accepted" if decision else "declined"
+            counter_salary = None
+            notes = ""
+
+        if response not in {"accepted", "renegotiate", "declined"}:
+            response = "declined"
+
+        repo.add_audit_log(
+            req_id,
+            AuditEntry(
+                node="offer_response_gate",
+                actor=f"candidate:{active_id}",
+                action=f"offer_{response}",
+                details={"offer_round": offer_round, "counter_salary": counter_salary, "notes": notes},
+            ),
+        )
+        return {
+            "offer_response": response,
+            "counter_salary": int(counter_salary) if counter_salary is not None else None,
+            "counter_offer_notes": notes,
+        }
+
+    def renegotiate_node(state: HiringGraphState) -> dict[str, Any]:
+        req_id = state["req_id"]
+        active_id = state.get("active_candidate_id") or ""
+        cand = repo.get_candidate(active_id)
+        if not cand:
+            raise ValueError(f"Candidate '{active_id}' not found")
+
+        salary_min = int(state["hiring_request"].get("salary_min", 60000))
+        salary_max = int(state["hiring_request"].get("salary_max", 120000))
+
+        proposal = selector.propose_renegotiation(
+            req_id=req_id,
+            hiring_request=state["hiring_request"],
+            candidate=cand,
+            current_offer=state.get("offer_terms") or {},
+            counter_salary=state.get("counter_salary"),
+            counter_notes=state.get("counter_offer_notes") or "",
+        )
+        repo.update_requisition(req_id, status=RequisitionStatus.RENEGOTIATING.value)
+
+        hr_decision = interrupt(
+            {
+                "gate": "renegotiate_approval",
+                "req_id": req_id,
+                "candidate_id": active_id,
+                "offer_round": state.get("offer_round", 1),
+                "candidate_counter_salary": state.get("counter_salary"),
+                "recommended_salary": proposal["recommended_salary"],
+                "recommended_bonus_pct": proposal["recommended_bonus_pct"],
+                "salary_min": salary_min,
+                "salary_max": salary_max,
+                "rationale": proposal["strategy_rationale"],
+                "prompt": "Approve or adjust counter-offer within band, or reject/cancel to close.",
+            }
+        )
+
+        if isinstance(hr_decision, dict):
+            cancelled = bool(hr_decision.get("cancel", False))
+            approved = bool(hr_decision.get("approved", False)) and not cancelled
+            raw_salary = hr_decision.get("final_salary")
+            raw_bonus = hr_decision.get("final_bonus_pct")
+            notes = str(hr_decision.get("notes", "")).strip()
+        else:
+            approved = bool(hr_decision)
+            raw_salary = None
+            raw_bonus = None
+            notes = ""
+
+        if not approved:
+            repo.add_audit_log(
+                req_id,
+                AuditEntry(
+                    node="renegotiate",
+                    actor="human:hr_comp",
+                    action="renegotiation_rejected",
+                    details={"candidate_id": active_id, "notes": notes},
+                ),
+            )
+            return {
+                "renegotiate_approved": False,
+                "status": RequisitionStatus.RENEGOTIATING.value,
+            }
+
+        final_salary = _clamp_salary(
+            int(raw_salary) if raw_salary is not None else proposal["recommended_salary"],
+            salary_min,
+            salary_max,
+        )
+        final_bonus = (
+            float(raw_bonus) if raw_bonus is not None else float(proposal["recommended_bonus_pct"])
+        )
+        final_bonus = max(0.0, min(final_bonus, 25.0))
+
+        updated_terms = dict(state.get("offer_terms") or {})
+        updated_terms["salary"] = final_salary
+        updated_terms["bonus_pct"] = final_bonus
+
+        repo.add_audit_log(
+            req_id,
+            AuditEntry(
+                node="renegotiate",
+                actor="human:hr_comp",
+                action="approved_counter_offer",
+                details={"final_salary": final_salary, "final_bonus_pct": final_bonus, "notes": notes},
+            ),
+        )
+        return {
+            "offer_terms": updated_terms,
+            "renegotiate_approved": True,
+            "status": RequisitionStatus.RENEGOTIATING.value,
+        }
+
+    def close_declined_node(state: HiringGraphState) -> dict[str, Any]:
+        req_id = state["req_id"]
+        active_id = state.get("active_candidate_id")
+        if active_id:
+            repo.update_candidate(active_id, stage=CandidateStage.WITHDRAWN)
+        repo.update_requisition(req_id, status=RequisitionStatus.CLOSED.value)
+        toolkit.send_notification(
+            req_id=req_id,
+            recipient=state["hiring_request"].get("hiring_manager_email", "manager@company.local"),
+            subject=f"[Closed - Offer Declined] Requisition {req_id}",
+            body="Candidate declined or negotiation cap reached without agreement. Requisition closed.",
+            channel="slack",
+            candidate_id=active_id,
+        )
+        repo.add_audit_log(
+            req_id,
+            AuditEntry(
+                node="close_declined",
+                actor="system:orchestrator",
+                action="closed_offer_declined",
+                details={"candidate_id": active_id, "offer_round": state.get("offer_round")},
+            ),
+        )
+        return {"status": RequisitionStatus.CLOSED.value}
+
+    def onboarding_node(state: HiringGraphState) -> dict[str, Any]:
+        req_id = state["req_id"]
+        active_id = state.get("active_candidate_id") or ""
+        cand = repo.get_candidate(active_id)
+        if not cand:
+            raise ValueError(f"Hired candidate '{active_id}' not found")
+
+        selector.trigger_onboarding(
+            req_id=req_id,
+            hiring_request=state["hiring_request"],
+            hired_candidate=cand,
+            offer_terms=state.get("offer_terms") or {},
+        )
+        repo.update_requisition(req_id, status=RequisitionStatus.HIRED_ONBOARDING.value)
+        return {"status": RequisitionStatus.HIRED_ONBOARDING.value}
 
     def route_after_jd_approval(state: HiringGraphState) -> str:
         approval = state.get("jd_approval_status")
@@ -353,10 +668,30 @@ def build_hiring_graph(
     def route_after_monitoring(state: HiringGraphState) -> str:
         metrics = state.get("applicant_metrics") or {}
         if metrics.get("enough_qualified"):
-            return "shortlist_handoff"
+            return "shortlist"
         if int(state.get("modify_count", 0)) >= MAX_JD_MODIFICATIONS:
             return "escalate_sourcing_limit"
         return "modify_jd"
+
+    def route_after_shortlist(state: HiringGraphState) -> str:
+        return "schedule_interview" if state.get("shortlisted_queue") else "close_unfilled"
+
+    def route_after_interview(state: HiringGraphState) -> str:
+        return "send_offer" if state.get("selection_decision") == "selected" else "regret_email"
+
+    def route_after_regret(state: HiringGraphState) -> str:
+        return "schedule_interview" if state.get("shortlisted_queue") else "close_unfilled"
+
+    def route_after_offer_response(state: HiringGraphState) -> str:
+        resp = state.get("offer_response")
+        if resp == "accepted":
+            return "onboarding"
+        if resp == "renegotiate" and int(state.get("offer_round", 1)) <= MAX_NEGOTIATION_ROUNDS:
+            return "renegotiate"
+        return "close_declined"
+
+    def route_after_renegotiate(state: HiringGraphState) -> str:
+        return "send_offer" if state.get("renegotiate_approved") else "close_declined"
 
     graph = StateGraph(HiringGraphState)
     graph.add_node("create_jd", create_jd_node)
@@ -369,7 +704,16 @@ def build_hiring_graph(
     graph.add_node("repost_jd", repost_jd_node)
     graph.add_node("wait_48_hours", wait_48_hours_node)
     graph.add_node("escalate_sourcing_limit", escalate_sourcing_limit_node)
-    graph.add_node("shortlist_handoff", shortlist_handoff_node)
+    graph.add_node("shortlist", shortlist_node)
+    graph.add_node("schedule_interview", schedule_interview_node)
+    graph.add_node("conduct_interview_gate", conduct_interview_gate_node)
+    graph.add_node("regret_email", regret_email_node)
+    graph.add_node("close_unfilled", close_unfilled_node)
+    graph.add_node("send_offer", send_offer_node)
+    graph.add_node("offer_response_gate", offer_response_gate_node)
+    graph.add_node("renegotiate", renegotiate_node)
+    graph.add_node("close_declined", close_declined_node)
+    graph.add_node("onboarding", onboarding_node)
 
     graph.add_edge(START, "create_jd")
     graph.add_edge("create_jd", "jd_approval_gate")
@@ -390,7 +734,7 @@ def build_hiring_graph(
         "monitor_applications",
         route_after_monitoring,
         {
-            "shortlist_handoff": "shortlist_handoff",
+            "shortlist": "shortlist",
             "modify_jd": "modify_jd",
             "escalate_sourcing_limit": "escalate_sourcing_limit",
         },
@@ -399,6 +743,35 @@ def build_hiring_graph(
     graph.add_edge("repost_jd", "wait_48_hours")
     graph.add_edge("wait_48_hours", "monitor_applications")
     graph.add_edge("escalate_sourcing_limit", END)
-    graph.add_edge("shortlist_handoff", END)
+    graph.add_conditional_edges(
+        "shortlist",
+        route_after_shortlist,
+        {"schedule_interview": "schedule_interview", "close_unfilled": "close_unfilled"},
+    )
+    graph.add_edge("schedule_interview", "conduct_interview_gate")
+    graph.add_conditional_edges(
+        "conduct_interview_gate",
+        route_after_interview,
+        {"send_offer": "send_offer", "regret_email": "regret_email"},
+    )
+    graph.add_conditional_edges(
+        "regret_email",
+        route_after_regret,
+        {"schedule_interview": "schedule_interview", "close_unfilled": "close_unfilled"},
+    )
+    graph.add_edge("close_unfilled", END)
+    graph.add_edge("send_offer", "offer_response_gate")
+    graph.add_conditional_edges(
+        "offer_response_gate",
+        route_after_offer_response,
+        {"onboarding": "onboarding", "renegotiate": "renegotiate", "close_declined": "close_declined"},
+    )
+    graph.add_conditional_edges(
+        "renegotiate",
+        route_after_renegotiate,
+        {"send_offer": "send_offer", "close_declined": "close_declined"},
+    )
+    graph.add_edge("close_declined", END)
+    graph.add_edge("onboarding", END)
 
     return graph.compile(checkpointer=checkpointer)

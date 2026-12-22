@@ -35,6 +35,11 @@ class Settings(BaseSettings):
     groq_model: str = "openai/gpt-oss-20b"
 
     database_url: str = "postgresql://hiring_user:hiring_pass@localhost:5432/hiring_automation"
+    cors_origins: str = "http://localhost:3000,http://127.0.0.1:3000"
+
+    def cors_origin_list(self) -> list[str]:
+        """Parse comma-separated CORS origins."""
+        return [origin.strip() for origin in self.cors_origins.split(",") if origin.strip()]
 
     def masked_database_url(self) -> str:
         """Return DATABASE_URL with password masked for safe logging."""

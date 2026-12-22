@@ -1,7 +1,7 @@
 """REST API routes for requisitions, workflows, candidate applications, and RAG knowledge."""
 
 from functools import lru_cache
-from typing import Any
+from typing import Any, Literal
 
 from fastapi import APIRouter, Depends, HTTPException, Query
 from pydantic import BaseModel, Field
@@ -21,6 +21,31 @@ class JDApprovalPayload(BaseModel):
 
     approved: bool
     feedback: str = Field(default="", max_length=1000)
+    cancel: bool = False
+
+
+class InterviewDecisionPayload(BaseModel):
+    """HITL decision payload for the Conduct Interview / Selected? gate."""
+
+    selected: bool
+    feedback: str = Field(default="", max_length=2000)
+
+
+class OfferResponsePayload(BaseModel):
+    """Candidate e-Sign / counter-offer payload for Offer Accepted? gate."""
+
+    response: Literal["accepted", "renegotiate", "declined"]
+    counter_salary: int | None = Field(default=None, gt=0)
+    notes: str = Field(default="", max_length=1000)
+
+
+class RenegotiationApprovalPayload(BaseModel):
+    """HR compensation approval payload for the Renegotiate gate."""
+
+    approved: bool
+    final_salary: int | None = Field(default=None, gt=0)
+    final_bonus_pct: float | None = Field(default=None, ge=0.0, le=25.0)
+    notes: str = Field(default="", max_length=1000)
     cancel: bool = False
 
 
@@ -180,9 +205,70 @@ def fast_forward_workflow_timer(
     req_id: str,
     service: HiringWorkflowService = Depends(get_workflow_service),
 ) -> dict[str, Any]:
-    """Simulate Wait 7 Days durable timer expiration for live demos and testing."""
+    """Simulate Wait 7 Days or Wait 48 Hours durable timer expiration."""
     try:
         return service.fast_forward_timer(req_id)
+    except KeyError as exc:
+        raise HTTPException(status_code=404, detail=str(exc)) from exc
+    except ValueError as exc:
+        raise HTTPException(status_code=409, detail=str(exc)) from exc
+
+
+@router.post("/workflows/{req_id}/interview-decision")
+def submit_interview_decision(
+    req_id: str,
+    payload: InterviewDecisionPayload,
+    service: HiringWorkflowService = Depends(get_workflow_service),
+) -> dict[str, Any]:
+    """Resume conduct_interview_gate with interview panel selection decision."""
+    try:
+        return service.submit_interview_decision(
+            req_id=req_id,
+            selected=payload.selected,
+            feedback=payload.feedback,
+        )
+    except KeyError as exc:
+        raise HTTPException(status_code=404, detail=str(exc)) from exc
+    except ValueError as exc:
+        raise HTTPException(status_code=409, detail=str(exc)) from exc
+
+
+@router.post("/workflows/{req_id}/offer-response")
+def submit_offer_response(
+    req_id: str,
+    payload: OfferResponsePayload,
+    service: HiringWorkflowService = Depends(get_workflow_service),
+) -> dict[str, Any]:
+    """Resume offer_response_gate with candidate accepted, renegotiate, or declined response."""
+    try:
+        return service.submit_offer_response(
+            req_id=req_id,
+            response=payload.response,
+            counter_salary=payload.counter_salary,
+            notes=payload.notes,
+        )
+    except KeyError as exc:
+        raise HTTPException(status_code=404, detail=str(exc)) from exc
+    except ValueError as exc:
+        raise HTTPException(status_code=409, detail=str(exc)) from exc
+
+
+@router.post("/workflows/{req_id}/renegotiate-approval")
+def submit_renegotiation_approval(
+    req_id: str,
+    payload: RenegotiationApprovalPayload,
+    service: HiringWorkflowService = Depends(get_workflow_service),
+) -> dict[str, Any]:
+    """Resume renegotiate gate with HR-approved counter-offer terms or cancellation."""
+    try:
+        return service.submit_renegotiation_decision(
+            req_id=req_id,
+            approved=payload.approved,
+            final_salary=payload.final_salary,
+            final_bonus_pct=payload.final_bonus_pct,
+            notes=payload.notes,
+            cancel=payload.cancel,
+        )
     except KeyError as exc:
         raise HTTPException(status_code=404, detail=str(exc)) from exc
     except ValueError as exc:

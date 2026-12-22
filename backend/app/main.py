@@ -1,6 +1,7 @@
 """FastAPI entrypoint for Hiring Automation."""
 
 from fastapi import FastAPI
+from fastapi.middleware.cors import CORSMiddleware
 import psycopg
 
 from app.api.routes import router as api_router
@@ -8,7 +9,17 @@ from app.config import get_settings
 from app.llm import get_llm_status
 
 settings = get_settings()
-app = FastAPI(title=settings.app_name, version="0.2.0")
+app = FastAPI(title=settings.app_name, version="0.5.0")
+app.add_middleware(
+    CORSMiddleware,
+    allow_origins=settings.cors_origin_list(),
+    allow_origin_regex=r"^https?://(localhost|127\.0\.0\.1|10\.\d+\.\d+\.\d+|192\.168\.\d+\.\d+|172\.(1[6-9]|2\d|3[01])\.\d+\.\d+)(:\d+)?$"
+    if settings.app_env == "development"
+    else None,
+    allow_credentials=True,
+    allow_methods=["*"],
+    allow_headers=["*"],
+)
 app.include_router(api_router)
 
 
@@ -28,7 +39,7 @@ def health_check(check_db: bool = False) -> dict:
 
     payload: dict = {
         "status": "ok",
-        "phase": "phase-3",
+        "phase": "phase-5",
         "env": settings.app_env,
         "database_url": settings.masked_database_url(),
     }

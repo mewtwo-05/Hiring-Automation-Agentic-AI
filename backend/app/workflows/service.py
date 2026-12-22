@@ -1,14 +1,15 @@
 """Workflow orchestration service managing LangGraph execution, HITL resume, and timers."""
 
-from collections.abc import Callable
+from collections.abc import Callable, Iterable
 from contextlib import nullcontext
-from typing import Any, TypeVar
+from typing import Any, Literal, TypeVar
 
 from langgraph.checkpoint.base import BaseCheckpointSaver
 from langgraph.checkpoint.postgres import PostgresSaver
 from langgraph.types import Command
 
 from app.agents.jd_strategist import JDStrategistAgent
+from app.agents.selection_offer import SelectionOfferAgent
 from app.agents.sourcing_triage import SourcingTriageAgent
 from app.db.repository import HiringRepository
 from app.models.hiring import AuditEntry, HiringGraphState, HiringRequestInput
@@ -41,6 +42,7 @@ class HiringWorkflowService:
         checkpointer: BaseCheckpointSaver[Any] | None = None,
         jd_agent: JDStrategistAgent | None = None,
         sourcing_agent: SourcingTriageAgent | None = None,
+        selection_agent: SelectionOfferAgent | None = None,
     ) -> None:
         self.repo = repo
         self.database_url = database_url
@@ -48,6 +50,7 @@ class HiringWorkflowService:
         self.toolkit = HiringToolkit(repo)
         self.jd_agent = jd_agent
         self.sourcing_agent = sourcing_agent
+        self.selection_agent = selection_agent
 
     def _run_with_graph(self, fn: Callable[[Any], T]) -> T:
         if self.checkpointer is not None:
@@ -64,8 +67,39 @@ class HiringWorkflowService:
                 checkpointer=cp,
                 jd_agent=self.jd_agent,
                 sourcing_agent=self.sourcing_agent,
+                selection_agent=self.selection_agent,
             )
             return fn(compiled)
+
+    def _resume_gate(
+        self,
+        req_id: str,
+        expected_nodes: Iterable[str],
+        gate_label: str,
+        resume_payload: dict[str, Any],
+    ) -> dict[str, Any]:
+        req = self.repo.get_requisition(req_id)
+        if not req:
+            raise KeyError(f"Requisition '{req_id}' not found")
+
+        expected = set(expected_nodes)
+        config = {"configurable": {"thread_id": req["thread_id"]}}
+
+        def _resume(graph: Any) -> dict[str, Any]:
+            snapshot = graph.get_state(config)
+            next_nodes = set(snapshot.next or ())
+            if not (next_nodes & expected):
+                raise ValueError(
+                    f"Requisition '{req_id}' is not paused at {gate_label} (next={snapshot.next})."
+                )
+            graph.invoke(Command(resume=resume_payload), config=config)
+            return _extract_interrupt_state(graph, config)
+
+        wf_state = self._run_with_graph(_resume)
+        return {
+            "requisition": self.repo.get_requisition(req_id),
+            "workflow": wf_state,
+        }
 
     def start_workflow(self, payload: HiringRequestInput) -> dict[str, Any]:
         """Create a hiring requisition and run until the first HITL interrupt (JD approval)."""
@@ -115,56 +149,77 @@ class HiringWorkflowService:
         cancel: bool = False,
     ) -> dict[str, Any]:
         """Resume the JD Approved? HITL gate with manager decision."""
-        req = self.repo.get_requisition(req_id)
-        if not req:
-            raise KeyError(f"Requisition '{req_id}' not found")
-
-        config = {"configurable": {"thread_id": req["thread_id"]}}
-
-        def _resume(graph: Any) -> dict[str, Any]:
-            snapshot = graph.get_state(config)
-            if "jd_approval_gate" not in (snapshot.next or ()):
-                raise ValueError(
-                    f"Requisition '{req_id}' is not paused at jd_approval_gate (next={snapshot.next})."
-                )
-            graph.invoke(
-                Command(resume={"approved": approved, "feedback": feedback, "cancel": cancel}),
-                config=config,
-            )
-            return _extract_interrupt_state(graph, config)
-
-        wf_state = self._run_with_graph(_resume)
-        return {
-            "requisition": self.repo.get_requisition(req_id),
-            "workflow": wf_state,
-        }
+        return self._resume_gate(
+            req_id=req_id,
+            expected_nodes=("jd_approval_gate",),
+            gate_label="jd_approval_gate",
+            resume_payload={"approved": approved, "feedback": feedback, "cancel": cancel},
+        )
 
     def fast_forward_timer(self, req_id: str) -> dict[str, Any]:
         """Simulate durable timer expiration (Wait 7 Days or Wait 48 Hours) for demos and tests."""
-        req = self.repo.get_requisition(req_id)
-        if not req:
-            raise KeyError(f"Requisition '{req_id}' not found")
+        return self._resume_gate(
+            req_id=req_id,
+            expected_nodes=TIMER_NODES,
+            gate_label="a timer",
+            resume_payload={"action": "timer_expired", "fast_forwarded": True},
+        )
 
-        config = {"configurable": {"thread_id": req["thread_id"]}}
+    def submit_interview_decision(
+        self,
+        req_id: str,
+        selected: bool,
+        feedback: str = "",
+    ) -> dict[str, Any]:
+        """Resume conduct_interview_gate with the interview panel's hire/reject decision."""
+        return self._resume_gate(
+            req_id=req_id,
+            expected_nodes=("conduct_interview_gate",),
+            gate_label="conduct_interview_gate",
+            resume_payload={"selected": selected, "feedback": feedback},
+        )
 
-        def _resume_timer(graph: Any) -> dict[str, Any]:
-            snapshot = graph.get_state(config)
-            next_nodes = set(snapshot.next or ())
-            if not (next_nodes & set(TIMER_NODES)):
-                raise ValueError(
-                    f"Requisition '{req_id}' is not waiting on a timer (next={snapshot.next})."
-                )
-            graph.invoke(
-                Command(resume={"action": "timer_expired", "fast_forwarded": True}),
-                config=config,
-            )
-            return _extract_interrupt_state(graph, config)
+    def submit_offer_response(
+        self,
+        req_id: str,
+        response: Literal["accepted", "renegotiate", "declined"],
+        counter_salary: int | None = None,
+        notes: str = "",
+    ) -> dict[str, Any]:
+        """Resume offer_response_gate with the candidate's e-Sign / counter-offer response."""
+        return self._resume_gate(
+            req_id=req_id,
+            expected_nodes=("offer_response_gate",),
+            gate_label="offer_response_gate",
+            resume_payload={
+                "response": response,
+                "counter_salary": counter_salary,
+                "notes": notes,
+            },
+        )
 
-        wf_state = self._run_with_graph(_resume_timer)
-        return {
-            "requisition": self.repo.get_requisition(req_id),
-            "workflow": wf_state,
-        }
+    def submit_renegotiation_decision(
+        self,
+        req_id: str,
+        approved: bool,
+        final_salary: int | None = None,
+        final_bonus_pct: float | None = None,
+        notes: str = "",
+        cancel: bool = False,
+    ) -> dict[str, Any]:
+        """Resume renegotiate HR approval interrupt with approved or declined terms."""
+        return self._resume_gate(
+            req_id=req_id,
+            expected_nodes=("renegotiate",),
+            gate_label="renegotiate",
+            resume_payload={
+                "approved": approved,
+                "final_salary": final_salary,
+                "final_bonus_pct": final_bonus_pct,
+                "notes": notes,
+                "cancel": cancel,
+            },
+        )
 
     def get_workflow_snapshot(self, req_id: str) -> dict[str, Any]:
         """Return persisted requisition, live LangGraph checkpoint state, candidates, inbox, and audits."""

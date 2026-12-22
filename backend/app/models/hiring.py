@@ -199,5 +199,7 @@ class HiringGraphState(TypedDict, total=False):
     offer_terms: dict[str, Any] | None
     offer_round: int
     offer_response: Literal["accepted", "renegotiate", "declined"] | None
+    counter_salary: int | None
     counter_offer_notes: str | None
+    renegotiate_approved: bool | None
     audit_log: list[dict[str, Any]]
