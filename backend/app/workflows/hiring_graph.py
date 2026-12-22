@@ -1,4 +1,4 @@
-"""LangGraph StateGraph implementing the stateful, HITL hiring workflow (Phase 2)."""
+"""LangGraph StateGraph implementing the stateful, HITL hiring workflow (Phases 2 & 3)."""
 
 from datetime import datetime, timedelta, timezone
 from typing import Any
@@ -8,11 +8,13 @@ from langgraph.graph import END, START, StateGraph
 from langgraph.types import interrupt
 
 from app.agents.jd_strategist import JDStrategistAgent
+from app.agents.sourcing_triage import MAX_JD_MODIFICATIONS, SourcingTriageAgent
 from app.db.repository import HiringRepository
 from app.models.hiring import AuditEntry, HiringGraphState, RequisitionStatus
 from app.tools.hiring_tools import HiringToolkit
 
 MAX_JD_REVISIONS = 3
+TIMER_NODES = ("wait_7_days", "wait_48_hours")
 
 
 def build_hiring_graph(
@@ -20,16 +22,98 @@ def build_hiring_graph(
     toolkit: HiringToolkit,
     checkpointer: BaseCheckpointSaver[Any],
     jd_agent: JDStrategistAgent | None = None,
+    sourcing_agent: SourcingTriageAgent | None = None,
 ):
-    """Compile the Phase 2 hiring StateGraph with HITL interrupts and durable timers."""
-    agent = jd_agent or JDStrategistAgent(toolkit=toolkit)
+    """Compile the hiring StateGraph with HITL interrupts, optimization loops, and durable timers."""
+    jd_strategist = jd_agent or JDStrategistAgent(toolkit=toolkit)
+    triage_agent = sourcing_agent or SourcingTriageAgent(toolkit=toolkit)
+
+    def _run_escalation(
+        req_id: str,
+        node_name: str,
+        action_name: str,
+        subject: str,
+        body: str,
+        details: dict[str, Any],
+    ) -> dict[str, Any]:
+        repo.update_requisition(req_id, status=RequisitionStatus.ESCALATED.value)
+        toolkit.send_notification(
+            req_id=req_id,
+            recipient="hr-ops@company.local",
+            subject=subject,
+            body=body,
+            channel="slack",
+        )
+        repo.add_audit_log(
+            req_id,
+            AuditEntry(
+                node=node_name,
+                actor="system:guardrail",
+                action=action_name,
+                details=details,
+            ),
+        )
+        return {"status": RequisitionStatus.ESCALATED.value}
+
+    def _wait_timer(
+        req_id: str,
+        gate_name: str,
+        delta: timedelta,
+        prompt: str,
+        extra: dict[str, Any] | None = None,
+    ) -> dict[str, Any]:
+        resume_at = (datetime.now(timezone.utc) + delta).isoformat()
+        repo.update_requisition(
+            req_id,
+            status=RequisitionStatus.WAITING_SOURCING.value,
+            resume_at=resume_at,
+        )
+        repo.add_audit_log(
+            req_id,
+            AuditEntry(
+                node=gate_name,
+                actor="system:durable_timer",
+                action="entered_sourcing_wait",
+                details={"resume_at": resume_at, **(extra or {})},
+            ),
+        )
+
+        event = interrupt(
+            {
+                "gate": gate_name,
+                "req_id": req_id,
+                "resume_at": resume_at,
+                "prompt": prompt,
+                **(extra or {}),
+            }
+        )
+
+        fast_forwarded = bool(event.get("fast_forwarded", False)) if isinstance(event, dict) else False
+        repo.update_requisition(
+            req_id,
+            status=RequisitionStatus.MONITORING.value,
+            resume_at=None,
+        )
+        repo.add_audit_log(
+            req_id,
+            AuditEntry(
+                node=gate_name,
+                actor="system:durable_timer",
+                action="timer_completed",
+                details={"fast_forwarded": fast_forwarded},
+            ),
+        )
+        return {
+            "resume_at": None,
+            "status": RequisitionStatus.MONITORING.value,
+        }
 
     def create_jd_node(state: HiringGraphState) -> dict[str, Any]:
         req_id = state["req_id"]
         revision_count = int(state.get("jd_revision_count", 0)) + 1
         feedback = state.get("jd_approval_feedback")
 
-        draft, meta = agent.create_or_revise_jd(
+        draft, meta = jd_strategist.create_or_revise_jd(
             req_id=req_id,
             hiring_request=state["hiring_request"],
             version=revision_count,
@@ -127,27 +211,17 @@ def build_hiring_graph(
 
     def escalate_jd_limit_node(state: HiringGraphState) -> dict[str, Any]:
         req_id = state["req_id"]
-        repo.update_requisition(req_id, status=RequisitionStatus.ESCALATED.value)
-        toolkit.send_notification(
+        return _run_escalation(
             req_id=req_id,
-            recipient="hr-ops@company.local",
+            node_name="escalate_jd_limit",
+            action_name="escalated_max_jd_revisions",
             subject=f"[Escalation] JD Revision Limit Reached ({req_id})",
             body=(
                 f"JD was rejected {MAX_JD_REVISIONS} times. Escalating to HR Operations for alignment. "
                 f"Last feedback: {state.get('jd_approval_feedback') or 'N/A'}"
             ),
-            channel="slack",
+            details={"max_revisions": MAX_JD_REVISIONS},
         )
-        repo.add_audit_log(
-            req_id,
-            AuditEntry(
-                node="escalate_jd_limit",
-                actor="system:guardrail",
-                action="escalated_max_jd_revisions",
-                details={"max_revisions": MAX_JD_REVISIONS},
-            ),
-        )
-        return {"status": RequisitionStatus.ESCALATED.value}
 
     def post_jd_node(state: HiringGraphState) -> dict[str, Any]:
         req_id = state["req_id"]
@@ -159,51 +233,112 @@ def build_hiring_graph(
         }
 
     def wait_7_days_node(state: HiringGraphState) -> dict[str, Any]:
+        return _wait_timer(
+            req_id=state["req_id"],
+            gate_name="wait_7_days",
+            delta=timedelta(days=7),
+            prompt="Waiting 7 days for applications. Use fast-forward endpoint in demo mode.",
+            extra={"duration_days": 7},
+        )
+
+    def monitor_applications_node(state: HiringGraphState) -> dict[str, Any]:
         req_id = state["req_id"]
-        resume_at = (datetime.now(timezone.utc) + timedelta(days=7)).isoformat()
-        repo.update_requisition(
-            req_id,
-            status=RequisitionStatus.WAITING_SOURCING.value,
-            resume_at=resume_at,
+        modify_count = int(state.get("modify_count", 0))
+        diagnostics, meta = triage_agent.evaluate_pool(
+            req_id=req_id,
+            hiring_request=state["hiring_request"],
+            current_jd=state.get("jd_draft") or {},
+            modify_count=modify_count,
         )
-        repo.add_audit_log(
-            req_id,
-            AuditEntry(
-                node="wait_7_days",
-                actor="system:durable_timer",
-                action="entered_sourcing_wait",
-                details={"resume_at": resume_at, "duration_days": 7},
-            ),
-        )
-
-        event = interrupt(
-            {
-                "gate": "wait_7_days",
-                "req_id": req_id,
-                "resume_at": resume_at,
-                "prompt": "Waiting 7 days for applications. Use fast-forward endpoint in demo mode.",
-            }
-        )
-
-        fast_forwarded = bool(event.get("fast_forwarded", False)) if isinstance(event, dict) else False
-        repo.update_requisition(
-            req_id,
-            status=RequisitionStatus.MONITORING.value,
-            resume_at=None,
-        )
-        repo.add_audit_log(
-            req_id,
-            AuditEntry(
-                node="wait_7_days",
-                actor="system:durable_timer",
-                action="timer_completed",
-                details={"fast_forwarded": fast_forwarded},
-            ),
-        )
+        metrics_dict = diagnostics.model_dump()
+        metrics_dict["recommended_modifications"] = meta.get("recommended_modifications", "")
+        repo.update_requisition(req_id, status=RequisitionStatus.MONITORING.value)
         return {
-            "resume_at": None,
+            "applicant_metrics": metrics_dict,
             "status": RequisitionStatus.MONITORING.value,
         }
+
+    def modify_jd_node(state: HiringGraphState) -> dict[str, Any]:
+        req_id = state["req_id"]
+        modify_count = int(state.get("modify_count", 0)) + 1
+        previous_jd = state.get("jd_draft") or {}
+        next_version = int(previous_jd.get("version", 1)) + 1
+        metrics = state.get("applicant_metrics") or {}
+
+        updated_jd, _ = jd_strategist.modify_jd_from_funnel(
+            req_id=req_id,
+            hiring_request=state["hiring_request"],
+            version=next_version,
+            previous_jd=previous_jd,
+            bottleneck_reason=metrics.get("bottleneck_reason", "Low qualified applicant volume"),
+            recommended_modifications=metrics.get(
+                "recommended_modifications", "Clarify role impact and distinguish nice-to-have skills."
+            ),
+        )
+        updated_dict = updated_jd.model_dump()
+        history = list(state.get("jd_history", []))
+        history.append(updated_dict)
+
+        repo.update_requisition(
+            req_id,
+            status=RequisitionStatus.MODIFYING_JD.value,
+            current_jd_json=updated_dict,
+            modify_count=modify_count,
+        )
+        return {
+            "jd_draft": updated_dict,
+            "jd_history": history,
+            "modify_count": modify_count,
+            "status": RequisitionStatus.MODIFYING_JD.value,
+        }
+
+    def repost_jd_node(state: HiringGraphState) -> dict[str, Any]:
+        req_id = state["req_id"]
+        jd_draft = state.get("jd_draft") or {}
+        urls = toolkit.publish_jd_to_boards(req_id, jd_draft, is_update=True)
+        return {
+            "posting_urls": urls,
+            "status": RequisitionStatus.POSTED.value,
+        }
+
+    def wait_48_hours_node(state: HiringGraphState) -> dict[str, Any]:
+        modify_count = int(state.get("modify_count", 1))
+        return _wait_timer(
+            req_id=state["req_id"],
+            gate_name="wait_48_hours",
+            delta=timedelta(hours=48),
+            prompt="Waiting 48 hours after JD update. Use fast-forward endpoint in demo mode.",
+            extra={"duration_hours": 48, "modify_count": modify_count},
+        )
+
+    def escalate_sourcing_limit_node(state: HiringGraphState) -> dict[str, Any]:
+        req_id = state["req_id"]
+        metrics = state.get("applicant_metrics") or {}
+        return _run_escalation(
+            req_id=req_id,
+            node_name="escalate_sourcing_limit",
+            action_name="escalated_max_jd_modifications",
+            subject=f"[Escalation] Sourcing Pool Insufficient After {MAX_JD_MODIFICATIONS} JD Updates ({req_id})",
+            body=(
+                f"Qualified applicants remained below threshold after {MAX_JD_MODIFICATIONS} JD modifications. "
+                f"Bottleneck: {metrics.get('bottleneck_reason', 'N/A')}"
+            ),
+            details={"max_modifications": MAX_JD_MODIFICATIONS, "metrics": metrics},
+        )
+
+    def shortlist_handoff_node(state: HiringGraphState) -> dict[str, Any]:
+        req_id = state["req_id"]
+        repo.update_requisition(req_id, status=RequisitionStatus.SHORTLISTING.value)
+        repo.add_audit_log(
+            req_id,
+            AuditEntry(
+                node="shortlist_handoff",
+                actor="system:orchestrator",
+                action="ready_for_shortlisting",
+                details={"metrics": state.get("applicant_metrics") or {}},
+            ),
+        )
+        return {"status": RequisitionStatus.SHORTLISTING.value}
 
     def route_after_jd_approval(state: HiringGraphState) -> str:
         approval = state.get("jd_approval_status")
@@ -215,12 +350,26 @@ def build_hiring_graph(
             return "escalate_jd_limit"
         return "create_jd"
 
+    def route_after_monitoring(state: HiringGraphState) -> str:
+        metrics = state.get("applicant_metrics") or {}
+        if metrics.get("enough_qualified"):
+            return "shortlist_handoff"
+        if int(state.get("modify_count", 0)) >= MAX_JD_MODIFICATIONS:
+            return "escalate_sourcing_limit"
+        return "modify_jd"
+
     graph = StateGraph(HiringGraphState)
     graph.add_node("create_jd", create_jd_node)
     graph.add_node("jd_approval_gate", jd_approval_gate_node)
     graph.add_node("escalate_jd_limit", escalate_jd_limit_node)
     graph.add_node("post_jd", post_jd_node)
     graph.add_node("wait_7_days", wait_7_days_node)
+    graph.add_node("monitor_applications", monitor_applications_node)
+    graph.add_node("modify_jd", modify_jd_node)
+    graph.add_node("repost_jd", repost_jd_node)
+    graph.add_node("wait_48_hours", wait_48_hours_node)
+    graph.add_node("escalate_sourcing_limit", escalate_sourcing_limit_node)
+    graph.add_node("shortlist_handoff", shortlist_handoff_node)
 
     graph.add_edge(START, "create_jd")
     graph.add_edge("create_jd", "jd_approval_gate")
@@ -236,6 +385,20 @@ def build_hiring_graph(
     )
     graph.add_edge("escalate_jd_limit", END)
     graph.add_edge("post_jd", "wait_7_days")
-    graph.add_edge("wait_7_days", END)
+    graph.add_edge("wait_7_days", "monitor_applications")
+    graph.add_conditional_edges(
+        "monitor_applications",
+        route_after_monitoring,
+        {
+            "shortlist_handoff": "shortlist_handoff",
+            "modify_jd": "modify_jd",
+            "escalate_sourcing_limit": "escalate_sourcing_limit",
+        },
+    )
+    graph.add_edge("modify_jd", "repost_jd")
+    graph.add_edge("repost_jd", "wait_48_hours")
+    graph.add_edge("wait_48_hours", "monitor_applications")
+    graph.add_edge("escalate_sourcing_limit", END)
+    graph.add_edge("shortlist_handoff", END)
 
     return graph.compile(checkpointer=checkpointer)

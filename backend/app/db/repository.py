@@ -154,7 +154,10 @@ class InMemoryHiringRepository:
         rec = self.candidates.get(candidate_id)
         if not rec:
             return None
-        updated = rec.model_copy(update=fields)
+        normalized = dict(fields)
+        if "stage" in normalized and isinstance(normalized["stage"], str):
+            normalized["stage"] = CandidateStage(normalized["stage"])
+        updated = rec.model_copy(update=normalized)
         self.candidates[candidate_id] = updated
         return updated
 

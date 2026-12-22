@@ -4,6 +4,11 @@ from fastapi.testclient import TestClient
 from langgraph.checkpoint.memory import InMemorySaver
 
 from app.agents.jd_strategist import JDAgentOutput, JDStrategistAgent
+from app.agents.sourcing_triage import (
+    CandidateRubricOutput,
+    FunnelDiagnosisOutput,
+    SourcingTriageAgent,
+)
 from app.api.routes import get_repository, get_workflow_service
 from app.db.repository import InMemoryHiringRepository
 from app.main import app
@@ -44,14 +49,34 @@ def _make_fake_llm(include_biased_term: bool = False):
     return _caller, calls
 
 
+def _fake_sourcing_llm(schema, system_prompt: str, user_prompt: str):
+    if schema is CandidateRubricOutput:
+        return CandidateRubricOutput(
+            rubric_score=80,
+            matched_skills=["Python", "FastAPI"],
+            missing_skills=[],
+            reasoning="Solid Python backend match.",
+        ), "mock-llm"
+    return FunnelDiagnosisOutput(
+        bottleneck_reason="Insufficient applicants in initial window.",
+        recommended_modifications="Broaden nice-to-have skills and emphasize remote flexibility.",
+    ), "mock-llm"
+
+
 def _setup_service(include_biased_term: bool = False):
     repo = InMemoryHiringRepository()
     seed_knowledge_base(repo, dim=768, allow_remote=False)
     toolkit = HiringToolkit(repo)
     fake_llm, llm_calls = _make_fake_llm(include_biased_term=include_biased_term)
     agent = JDStrategistAgent(toolkit=toolkit, llm_caller=fake_llm)
+    sourcing_agent = SourcingTriageAgent(toolkit=toolkit, llm_caller=_fake_sourcing_llm)
     checkpointer = InMemorySaver()
-    service = HiringWorkflowService(repo=repo, checkpointer=checkpointer, jd_agent=agent)
+    service = HiringWorkflowService(
+        repo=repo,
+        checkpointer=checkpointer,
+        jd_agent=agent,
+        sourcing_agent=sourcing_agent,
+    )
     return repo, service, llm_calls
 
 
@@ -87,10 +112,11 @@ def test_phase2_happy_path_create_approve_post_wait_fast_forward() -> None:
     assert approved["workflow"]["pending_interrupt"]["gate"] == "wait_7_days"
 
     resumed = service.fast_forward_timer(req_id)
-    assert resumed["requisition"]["status"] == RequisitionStatus.MONITORING.value
-    assert resumed["requisition"]["resume_at"] is None
-    assert resumed["workflow"]["next_nodes"] == []
-    assert resumed["workflow"]["pending_interrupt"] is None
+    assert resumed["requisition"]["status"] == RequisitionStatus.WAITING_SOURCING.value
+    assert resumed["requisition"]["modify_count"] == 1
+    assert resumed["requisition"]["resume_at"] is not None
+    assert resumed["workflow"]["next_nodes"] == ["wait_48_hours"]
+    assert resumed["workflow"]["pending_interrupt"]["gate"] == "wait_48_hours"
 
 
 def test_phase2_jd_revision_loop_and_max_escalation() -> None:
@@ -154,7 +180,8 @@ def test_phase2_fastapi_workflow_endpoints() -> None:
 
         ff_resp = client.post(f"/api/workflows/{req_id}/timer/fast-forward")
         assert ff_resp.status_code == 200
-        assert ff_resp.json()["requisition"]["status"] == "MONITORING"
+        assert ff_resp.json()["requisition"]["modify_count"] == 1
+        assert ff_resp.json()["workflow"]["pending_interrupt"]["gate"] == "wait_48_hours"
 
         snap = client.get(f"/api/workflows/{req_id}")
         assert snap.status_code == 200

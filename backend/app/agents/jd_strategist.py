@@ -45,15 +45,20 @@ class JDStrategistAgent:
         self.toolkit = toolkit
         self.llm_caller = llm_caller or _default_llm_caller
 
-    def create_or_revise_jd(
+    def _generate_jd(
         self,
         req_id: str,
         hiring_request: dict[str, Any],
         version: int,
-        feedback: str | None = None,
+        node_name: str,
+        action_name: str,
+        context_label: str,
+        context_body: str,
+        approval_status: str,
+        feedback_record: str = "",
         previous_jd: dict[str, Any] | None = None,
     ) -> tuple[JDDraft, dict[str, Any]]:
-        """Retrieve HR RAG context, generate a compliant JD draft, and audit the decision."""
+        """Shared RAG-grounded JD generation helper for creation, revision, and optimization."""
         title = hiring_request.get("title", "Software Engineer")
         skills = ", ".join(hiring_request.get("must_have_skills", []))
         query = f"{title} {hiring_request.get('seniority', '')} {skills}"
@@ -74,12 +79,12 @@ class JDStrategistAgent:
             "(such as rockstar, ninja, guru, digital native, or gendered phrasing)."
         )
 
-        revision_block = ""
-        if feedback:
-            revision_block = (
-                f"\n\nREVISION FEEDBACK FROM HIRING MANAGER:\n{feedback}\n"
+        extra_block = ""
+        if context_body:
+            extra_block = (
+                f"\n\n{context_label}:\n{context_body}\n"
                 f"PRIOR DRAFT SUMMARY:\n{(previous_jd or {}).get('summary', '')}\n"
-                "Address every point in the feedback clearly."
+                "Address every point clearly without exceeding the approved salary band."
             )
 
         user_prompt = (
@@ -92,7 +97,7 @@ class JDStrategistAgent:
             f"- Nice-to-have skills: {hiring_request.get('nice_to_have_skills', [])}\n"
             f"- Approved salary range: {hiring_request.get('salary_min')} - {hiring_request.get('salary_max')}\n"
             f"- Manager notes: {hiring_request.get('notes', '')}\n"
-            f"{revision_block}\n\n"
+            f"{extra_block}\n\n"
             f"INTERNAL HR KNOWLEDGE (RAG):\n{rag_context}"
         )
 
@@ -122,15 +127,15 @@ class JDStrategistAgent:
             req_id=req_id,
             version=version,
             jd_json=draft.model_dump(),
-            approval_status="pending",
-            feedback=feedback or "",
+            approval_status=approval_status,
+            feedback=feedback_record,
         )
         self.toolkit.repo.add_audit_log(
             req_id,
             AuditEntry(
-                node="create_jd",
+                node=node_name,
                 actor=f"agent:jd_strategist ({provider})",
-                action="revised_jd" if feedback else "created_jd",
+                action=action_name,
                 details={
                     "version": version,
                     "rag_docs_used": [d["doc_id"] for d in (templates + bands + policies)],
@@ -140,3 +145,52 @@ class JDStrategistAgent:
             ),
         )
         return draft, {"provider": provider, "reasoning": output.reasoning, "flagged_terms": flagged}
+
+    def create_or_revise_jd(
+        self,
+        req_id: str,
+        hiring_request: dict[str, Any],
+        version: int,
+        feedback: str | None = None,
+        previous_jd: dict[str, Any] | None = None,
+    ) -> tuple[JDDraft, dict[str, Any]]:
+        """Retrieve HR RAG context, generate a compliant JD draft, and audit the decision."""
+        return self._generate_jd(
+            req_id=req_id,
+            hiring_request=hiring_request,
+            version=version,
+            node_name="create_jd",
+            action_name="revised_jd" if feedback else "created_jd",
+            context_label="REVISION FEEDBACK FROM HIRING MANAGER",
+            context_body=feedback or "",
+            approval_status="pending",
+            feedback_record=feedback or "",
+            previous_jd=previous_jd,
+        )
+
+    def modify_jd_from_funnel(
+        self,
+        req_id: str,
+        hiring_request: dict[str, Any],
+        version: int,
+        previous_jd: dict[str, Any],
+        bottleneck_reason: str,
+        recommended_modifications: str,
+    ) -> tuple[JDDraft, dict[str, Any]]:
+        """Modify an underperforming JD based on Sourcing & Triage funnel diagnostics."""
+        diagnosis_summary = (
+            f"Funnel bottleneck: {bottleneck_reason}\n"
+            f"Recommended changes: {recommended_modifications}"
+        )
+        return self._generate_jd(
+            req_id=req_id,
+            hiring_request=hiring_request,
+            version=version,
+            node_name="modify_jd",
+            action_name="modified_jd_for_sourcing",
+            context_label="SOURCING FUNNEL DIAGNOSTICS",
+            context_body=diagnosis_summary,
+            approval_status="auto_modified",
+            feedback_record=diagnosis_summary,
+            previous_jd=previous_jd,
+        )

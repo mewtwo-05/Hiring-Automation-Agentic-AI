@@ -9,10 +9,11 @@ from langgraph.checkpoint.postgres import PostgresSaver
 from langgraph.types import Command
 
 from app.agents.jd_strategist import JDStrategistAgent
+from app.agents.sourcing_triage import SourcingTriageAgent
 from app.db.repository import HiringRepository
 from app.models.hiring import AuditEntry, HiringGraphState, HiringRequestInput
 from app.tools.hiring_tools import HiringToolkit
-from app.workflows.hiring_graph import build_hiring_graph
+from app.workflows.hiring_graph import TIMER_NODES, build_hiring_graph
 
 T = TypeVar("T")
 
@@ -39,12 +40,14 @@ class HiringWorkflowService:
         database_url: str | None = None,
         checkpointer: BaseCheckpointSaver[Any] | None = None,
         jd_agent: JDStrategistAgent | None = None,
+        sourcing_agent: SourcingTriageAgent | None = None,
     ) -> None:
         self.repo = repo
         self.database_url = database_url
         self.checkpointer = checkpointer
         self.toolkit = HiringToolkit(repo)
         self.jd_agent = jd_agent
+        self.sourcing_agent = sourcing_agent
 
     def _run_with_graph(self, fn: Callable[[Any], T]) -> T:
         if self.checkpointer is not None:
@@ -60,6 +63,7 @@ class HiringWorkflowService:
                 toolkit=self.toolkit,
                 checkpointer=cp,
                 jd_agent=self.jd_agent,
+                sourcing_agent=self.sourcing_agent,
             )
             return fn(compiled)
 
@@ -136,7 +140,7 @@ class HiringWorkflowService:
         }
 
     def fast_forward_timer(self, req_id: str) -> dict[str, Any]:
-        """Simulate durable timer expiration (e.g., Wait 7 Days) for demos and tests."""
+        """Simulate durable timer expiration (Wait 7 Days or Wait 48 Hours) for demos and tests."""
         req = self.repo.get_requisition(req_id)
         if not req:
             raise KeyError(f"Requisition '{req_id}' not found")
@@ -145,7 +149,8 @@ class HiringWorkflowService:
 
         def _resume_timer(graph: Any) -> dict[str, Any]:
             snapshot = graph.get_state(config)
-            if "wait_7_days" not in (snapshot.next or ()):
+            next_nodes = set(snapshot.next or ())
+            if not (next_nodes & set(TIMER_NODES)):
                 raise ValueError(
                     f"Requisition '{req_id}' is not waiting on a timer (next={snapshot.next})."
                 )
@@ -162,7 +167,7 @@ class HiringWorkflowService:
         }
 
     def get_workflow_snapshot(self, req_id: str) -> dict[str, Any]:
-        """Return persisted requisition, live LangGraph checkpoint state, inbox, and audits."""
+        """Return persisted requisition, live LangGraph checkpoint state, candidates, inbox, and audits."""
         req = self.repo.get_requisition(req_id)
         if not req:
             raise KeyError(f"Requisition '{req_id}' not found")
@@ -172,6 +177,8 @@ class HiringWorkflowService:
         return {
             "requisition": req,
             "workflow": wf_state,
+            "funnel_metrics": self.toolkit.get_funnel_metrics(req_id),
+            "candidates": [c.model_dump(mode="json") for c in self.repo.list_candidates(req_id)],
             "inbox_messages": [m.model_dump(mode="json") for m in self.repo.list_inbox_messages(req_id)],
             "audit_logs": self.repo.list_audit_logs(req_id),
         }

@@ -28,7 +28,7 @@ def health_check(check_db: bool = False) -> dict:
 
     payload: dict = {
         "status": "ok",
-        "phase": "phase-2",
+        "phase": "phase-3",
         "env": settings.app_env,
         "database_url": settings.masked_database_url(),
     }
