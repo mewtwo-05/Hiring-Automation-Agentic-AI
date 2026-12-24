@@ -7,13 +7,24 @@ from app.config import get_settings
 
 
 def get_schema_statements(embedding_dim: int = 768) -> list[str]:
-    """Return idempotent SQL statements for all app and RAG tables."""
+    """Return idempotent SQL statements for all app, auth, and RAG tables."""
     return [
         "CREATE EXTENSION IF NOT EXISTS vector;",
+        """
+        CREATE TABLE IF NOT EXISTS users (
+            user_id TEXT PRIMARY KEY,
+            email TEXT UNIQUE NOT NULL,
+            password_hash TEXT NOT NULL,
+            full_name TEXT NOT NULL,
+            role TEXT NOT NULL,
+            created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+        );
+        """,
         """
         CREATE TABLE IF NOT EXISTS requisitions (
             req_id TEXT PRIMARY KEY,
             thread_id TEXT UNIQUE NOT NULL,
+            created_by_user_id TEXT,
             title TEXT NOT NULL,
             department TEXT NOT NULL,
             seniority TEXT NOT NULL,
@@ -28,6 +39,7 @@ def get_schema_statements(embedding_dim: int = 768) -> list[str]:
             updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
         );
         """,
+        "ALTER TABLE requisitions ADD COLUMN IF NOT EXISTS created_by_user_id TEXT;",
         """
         CREATE TABLE IF NOT EXISTS jd_versions (
             id SERIAL PRIMARY KEY,
@@ -43,6 +55,7 @@ def get_schema_statements(embedding_dim: int = 768) -> list[str]:
         CREATE TABLE IF NOT EXISTS candidates (
             candidate_id TEXT PRIMARY KEY,
             req_id TEXT NOT NULL REFERENCES requisitions(req_id) ON DELETE CASCADE,
+            user_id TEXT,
             name TEXT NOT NULL,
             email TEXT NOT NULL,
             phone TEXT DEFAULT '',
@@ -60,6 +73,7 @@ def get_schema_statements(embedding_dim: int = 768) -> list[str]:
             created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
         );
         """,
+        "ALTER TABLE candidates ADD COLUMN IF NOT EXISTS user_id TEXT;",
         """
         CREATE TABLE IF NOT EXISTS inbox_messages (
             message_id TEXT PRIMARY KEY,

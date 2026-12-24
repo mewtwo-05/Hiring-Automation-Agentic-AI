@@ -63,15 +63,23 @@ class HiringToolkit:
         return urls
 
     def submit_candidate_application(
-        self, req_id: str, application: CandidateApplicationInput
+        self,
+        req_id: str,
+        application: CandidateApplicationInput,
+        user_id: str | None = None,
     ) -> CandidateRecord:
         redacted = redact_pii(application.resume_text, candidate_name=application.name)
-        candidate = self.repo.add_candidate(req_id, application, redacted_resume=redacted)
+        candidate = self.repo.add_candidate(
+            req_id,
+            application,
+            redacted_resume=redacted,
+            user_id=user_id,
+        )
         self.repo.add_audit_log(
             req_id,
             AuditEntry(
                 node="job_portal",
-                actor=f"candidate:{candidate.candidate_id}",
+                actor=f"candidate:{user_id or candidate.candidate_id}",
                 action="submitted_application",
                 details={"pii_redacted": True, "years_experience": application.years_experience},
             ),

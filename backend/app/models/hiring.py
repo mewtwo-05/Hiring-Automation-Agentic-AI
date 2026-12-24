@@ -7,6 +7,37 @@ from typing import Any, Literal, TypedDict
 from pydantic import BaseModel, Field, model_validator
 
 
+class UserRole(str, Enum):
+    CANDIDATE = "CANDIDATE"
+    HIRING_MANAGER = "HIRING_MANAGER"
+    HR_ADMIN = "HR_ADMIN"
+
+
+class UserPublic(BaseModel):
+    """Public user profile returned to UI and stored in auth context."""
+
+    user_id: str
+    email: str
+    full_name: str
+    role: UserRole
+    created_at: datetime = Field(default_factory=lambda: datetime.now(timezone.utc))
+
+
+class UserRegisterInput(BaseModel):
+    """Self-service signup payload (always creates CANDIDATE role)."""
+
+    email: str = Field(..., min_length=3, max_length=180)
+    full_name: str = Field(..., min_length=2, max_length=120)
+    password: str = Field(..., min_length=6, max_length=128)
+
+
+class UserLoginInput(BaseModel):
+    """Login credentials payload."""
+
+    email: str = Field(..., min_length=3, max_length=180)
+    password: str = Field(..., min_length=1, max_length=128)
+
+
 class RequisitionStatus(str, Enum):
     INIT = "INIT"
     JD_DRAFTING = "JD_DRAFTING"
@@ -115,6 +146,7 @@ class CandidateRecord(BaseModel):
 
     candidate_id: str
     req_id: str
+    user_id: str | None = None
     name: str
     email: str
     phone: str = ""

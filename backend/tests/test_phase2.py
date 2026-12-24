@@ -10,9 +10,10 @@ from app.agents.sourcing_triage import (
     SourcingTriageAgent,
 )
 from app.api.routes import get_repository, get_workflow_service
+from app.auth.security import get_current_user
 from app.db.repository import InMemoryHiringRepository
 from app.main import app
-from app.models.hiring import HiringRequestInput, RequisitionStatus
+from app.models.hiring import HiringRequestInput, RequisitionStatus, UserPublic, UserRole
 from app.rag.knowledge import seed_knowledge_base
 from app.tools.hiring_tools import HiringToolkit
 from app.workflows.service import HiringWorkflowService
@@ -158,8 +159,10 @@ def test_phase2_jd_cancellation_and_bias_sanitization() -> None:
 
 def test_phase2_fastapi_workflow_endpoints() -> None:
     repo, service, _ = _setup_service()
+    hr_user = UserPublic(user_id="usr_hr", email="hr@company.local", full_name="HR Admin", role=UserRole.HR_ADMIN)
     app.dependency_overrides[get_repository] = lambda: repo
     app.dependency_overrides[get_workflow_service] = lambda: service
+    app.dependency_overrides[get_current_user] = lambda: hr_user
     client = TestClient(app)
 
     try:

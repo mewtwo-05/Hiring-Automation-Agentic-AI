@@ -20,6 +20,7 @@ from app.agents.sourcing_triage import (
     SourcingTriageAgent,
 )
 from app.api.routes import get_repository, get_workflow_service
+from app.auth.security import get_current_user
 from app.db.repository import InMemoryHiringRepository
 from app.main import app
 from app.models.hiring import (
@@ -27,6 +28,8 @@ from app.models.hiring import (
     CandidateStage,
     HiringRequestInput,
     RequisitionStatus,
+    UserPublic,
+    UserRole,
 )
 from app.rag.knowledge import seed_knowledge_base
 from app.tools.hiring_tools import HiringToolkit
@@ -292,8 +295,13 @@ def test_phase4_offer_renegotiation_clamped_within_band_and_max_rounds_cap() -> 
 
 def test_phase4_fastapi_full_lifecycle_http() -> None:
     repo, _, service = _setup_full_service()
+    hr_user = UserPublic(user_id="usr_hr", email="hr@company.local", full_name="HR Admin", role=UserRole.HR_ADMIN)
+    cand_user = UserPublic(user_id="usr_meera", email="meera@example.com", full_name="Meera Nair", role=UserRole.CANDIDATE)
+    active_user = [hr_user]
+
     app.dependency_overrides[get_repository] = lambda: repo
     app.dependency_overrides[get_workflow_service] = lambda: service
+    app.dependency_overrides[get_current_user] = lambda: active_user[0]
     client = TestClient(app)
 
     try:
@@ -314,6 +322,7 @@ def test_phase4_fastapi_full_lifecycle_http() -> None:
         bad_gate = client.post(f"/api/workflows/{req_id}/interview-decision", json={"selected": True})
         assert bad_gate.status_code == 409
 
+        active_user[0] = cand_user
         client.post(
             f"/api/requisitions/{req_id}/apply",
             json={
@@ -323,6 +332,8 @@ def test_phase4_fastapi_full_lifecycle_http() -> None:
                 "years_experience": 6.0,
             },
         )
+
+        active_user[0] = hr_user
         ff = client.post(f"/api/workflows/{req_id}/timer/fast-forward")
         assert ff.json()["workflow"]["pending_interrupt"]["gate"] == "interview_decision"
 
@@ -332,18 +343,21 @@ def test_phase4_fastapi_full_lifecycle_http() -> None:
         )
         assert sel.json()["workflow"]["pending_interrupt"]["gate"] == "offer_response"
 
+        active_user[0] = cand_user
         neg = client.post(
             f"/api/workflows/{req_id}/offer-response",
             json={"response": "renegotiate", "counter_salary": 120000, "notes": "Match competing offer"},
         )
         assert neg.json()["workflow"]["pending_interrupt"]["gate"] == "renegotiate_approval"
 
+        active_user[0] = hr_user
         hr_ok = client.post(
             f"/api/workflows/{req_id}/renegotiate-approval",
             json={"approved": True, "final_salary": 120000, "final_bonus_pct": 12.0},
         )
         assert hr_ok.json()["workflow"]["pending_interrupt"]["offer_terms"]["salary"] == 120000
 
+        active_user[0] = cand_user
         acc = client.post(
             f"/api/workflows/{req_id}/offer-response",
             json={"response": "accepted", "notes": "Signed!"},

@@ -16,12 +16,13 @@ Stateful, Human-in-the-Loop (HITL) multi-agent hiring automation system built wi
    - Groq key (`GROQ_API_KEY`) and active `GROQ_MODEL`
    - Keep default `DATABASE_URL` for local Docker Postgres, or replace with a Neon/Supabase PostgreSQL URL.
 
-2. **Start PostgreSQL + `pgvector` and initialize schema + RAG docs:**
+2. **Start PostgreSQL + `pgvector` and initialize schema, RAG docs, and demo users:**
    ```powershell
    docker compose up -d
    cd backend
    .\.venv\Scripts\python.exe scripts\init_db.py
    ```
+   *(In `development` mode, `init_db.py` seeds 3 demo accounts with password `DemoPass123!`: `hr@company.local`, `manager@company.local`, `candidate@example.com`.)*
 
 3. **Run backend tests & LLM smoke check:**
    ```powershell

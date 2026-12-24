@@ -96,6 +96,9 @@ def build_hiring_graph(
         )
 
         fast_forwarded = bool(event.get("fast_forwarded", False)) if isinstance(event, dict) else False
+        timer_actor = (
+            str(event.get("_actor")) if isinstance(event, dict) and event.get("_actor") else "system:durable_timer"
+        )
         repo.update_requisition(
             req_id,
             status=RequisitionStatus.MONITORING.value,
@@ -105,7 +108,7 @@ def build_hiring_graph(
             req_id,
             AuditEntry(
                 node=gate_name,
-                actor="system:durable_timer",
+                actor=timer_actor,
                 action="timer_completed",
                 details={"fast_forwarded": fast_forwarded},
             ),
@@ -179,10 +182,12 @@ def build_hiring_graph(
             cancelled = bool(decision.get("cancel", False))
             approved = bool(decision.get("approved", False))
             feedback = str(decision.get("feedback", "")).strip()
+            actor = str(decision.get("_actor") or "human:hiring_manager")
         else:
             cancelled = False
             approved = bool(decision)
             feedback = ""
+            actor = "human:hiring_manager"
 
         if cancelled:
             repo.update_requisition(req_id, status=RequisitionStatus.CLOSED.value)
@@ -190,7 +195,7 @@ def build_hiring_graph(
                 req_id,
                 AuditEntry(
                     node="jd_approval_gate",
-                    actor="human:hiring_manager",
+                    actor=actor,
                     action="cancelled_requisition",
                     details={"feedback": feedback, "version": revision_count},
                 ),
@@ -206,7 +211,7 @@ def build_hiring_graph(
             req_id,
             AuditEntry(
                 node="jd_approval_gate",
-                actor="human:hiring_manager",
+                actor=actor,
                 action=f"jd_{approval_status}",
                 details={"version": revision_count, "feedback": feedback},
             ),
@@ -399,9 +404,11 @@ def build_hiring_graph(
         if isinstance(decision, dict):
             selected = bool(decision.get("selected", False))
             feedback = str(decision.get("feedback", "")).strip()
+            actor = str(decision.get("_actor") or "human:interview_panel")
         else:
             selected = bool(decision)
             feedback = ""
+            actor = "human:interview_panel"
 
         outcome = "selected" if selected else "rejected"
         repo.update_candidate(
@@ -414,7 +421,7 @@ def build_hiring_graph(
             req_id,
             AuditEntry(
                 node="conduct_interview_gate",
-                actor="human:interview_panel",
+                actor=actor,
                 action=f"interview_{outcome}",
                 details={"candidate_id": active_id, "feedback": feedback},
             ),
@@ -499,10 +506,12 @@ def build_hiring_graph(
             response = str(decision.get("response", "declined")).lower()
             counter_salary = decision.get("counter_salary")
             notes = str(decision.get("notes", "")).strip()
+            actor = str(decision.get("_actor") or f"candidate:{active_id}")
         else:
             response = "accepted" if decision else "declined"
             counter_salary = None
             notes = ""
+            actor = f"candidate:{active_id}"
 
         if response not in {"accepted", "renegotiate", "declined"}:
             response = "declined"
@@ -511,7 +520,7 @@ def build_hiring_graph(
             req_id,
             AuditEntry(
                 node="offer_response_gate",
-                actor=f"candidate:{active_id}",
+                actor=actor,
                 action=f"offer_{response}",
                 details={"offer_round": offer_round, "counter_salary": counter_salary, "notes": notes},
             ),
@@ -564,18 +573,20 @@ def build_hiring_graph(
             raw_salary = hr_decision.get("final_salary")
             raw_bonus = hr_decision.get("final_bonus_pct")
             notes = str(hr_decision.get("notes", "")).strip()
+            actor = str(hr_decision.get("_actor") or "human:hr_comp")
         else:
             approved = bool(hr_decision)
             raw_salary = None
             raw_bonus = None
             notes = ""
+            actor = "human:hr_comp"
 
         if not approved:
             repo.add_audit_log(
                 req_id,
                 AuditEntry(
                     node="renegotiate",
-                    actor="human:hr_comp",
+                    actor=actor,
                     action="renegotiation_rejected",
                     details={"candidate_id": active_id, "notes": notes},
                 ),
@@ -603,7 +614,7 @@ def build_hiring_graph(
             req_id,
             AuditEntry(
                 node="renegotiate",
-                actor="human:hr_comp",
+                actor=actor,
                 action="approved_counter_offer",
                 details={"final_salary": final_salary, "final_bonus_pct": final_bonus, "notes": notes},
             ),

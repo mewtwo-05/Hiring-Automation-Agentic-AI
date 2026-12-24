@@ -7,6 +7,7 @@ BACKEND_DIR = Path(__file__).resolve().parents[1]
 if str(BACKEND_DIR) not in sys.path:
     sys.path.insert(0, str(BACKEND_DIR))
 
+from app.auth.security import seed_demo_users  # noqa: E402
 from app.config import get_settings  # noqa: E402
 from app.db.repository import PostgresHiringRepository  # noqa: E402
 from app.db.schema import init_database  # noqa: E402
@@ -19,7 +20,11 @@ def main() -> int:
     init_database(settings.database_url, settings.embedding_dim)
     repo = PostgresHiringRepository(settings.database_url)
     count = seed_knowledge_base(repo, dim=settings.embedding_dim)
-    print(f"[OK] Schema ready, LangGraph checkpoints initialized, and {count} knowledge docs seeded.")
+    users_created = seed_demo_users(repo) if settings.app_env == "development" else 0
+    print(
+        f"[OK] Schema ready, LangGraph checkpoints initialized, {count} knowledge docs seeded, "
+        f"and {users_created} new demo user(s) created."
+    )
     return 0
 
 

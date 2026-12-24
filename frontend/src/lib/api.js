@@ -4,6 +4,7 @@ async function request(path, options = {}) {
   let res;
   try {
     res = await fetch(`${API_BASE}${path}`, {
+      credentials: "include",
       headers: {
         "Content-Type": "application/json",
         ...(options.headers || {}),
@@ -30,7 +31,9 @@ async function request(path, options = {}) {
         "FastAPI backend is not reachable on port 8000. Start it in Terminal 1 with: uvicorn app.main:app --reload"
       );
     }
-    throw new Error(data.detail || `Request failed (${res.status})`);
+    const err = new Error(data.detail || `Request failed (${res.status})`);
+    err.status = res.status;
+    throw err;
   }
   return data;
 }
@@ -39,6 +42,31 @@ export const api = {
   baseUrl: API_BASE,
   getHealth: () => request("/health?check_db=true"),
   getLlmStatus: () => request("/llm/status"),
+
+  // Auth
+  register: (payload) =>
+    request("/api/auth/register", { method: "POST", body: JSON.stringify(payload) }),
+  login: (payload) =>
+    request("/api/auth/login", { method: "POST", body: JSON.stringify(payload) }),
+  logout: () => request("/api/auth/logout", { method: "POST" }),
+  me: () => request("/api/auth/me"),
+  demoAccounts: () => request("/api/auth/demo-accounts"),
+
+  // Candidate & Public
+  listPublicJobs: () => request("/api/jobs"),
+  listMyApplications: () => request("/api/my-applications"),
+  applyCandidate: (reqId, payload) =>
+    request(`/api/requisitions/${reqId}/apply`, {
+      method: "POST",
+      body: JSON.stringify(payload),
+    }),
+  submitOfferResponse: (reqId, payload) =>
+    request(`/api/workflows/${reqId}/offer-response`, {
+      method: "POST",
+      body: JSON.stringify(payload),
+    }),
+
+  // Manager & HR Admin
   listRequisitions: () => request("/api/requisitions"),
   getWorkflow: (reqId) => request(`/api/workflows/${reqId}`),
   startWorkflow: (payload) =>
@@ -51,30 +79,23 @@ export const api = {
       method: "POST",
       body: JSON.stringify(payload),
     }),
-  fastForwardTimer: (reqId) =>
-    request(`/api/workflows/${reqId}/timer/fast-forward`, {
-      method: "POST",
-    }),
-  applyCandidate: (reqId, payload) =>
-    request(`/api/requisitions/${reqId}/apply`, {
-      method: "POST",
-      body: JSON.stringify(payload),
-    }),
   submitInterviewDecision: (reqId, payload) =>
     request(`/api/workflows/${reqId}/interview-decision`, {
       method: "POST",
       body: JSON.stringify(payload),
     }),
-  submitOfferResponse: (reqId, payload) =>
-    request(`/api/workflows/${reqId}/offer-response`, {
+
+  // HR Admin Only
+  fastForwardTimer: (reqId) =>
+    request(`/api/workflows/${reqId}/timer/fast-forward`, {
       method: "POST",
-      body: JSON.stringify(payload),
     }),
   submitRenegotiationApproval: (reqId, payload) =>
     request(`/api/workflows/${reqId}/renegotiate-approval`, {
       method: "POST",
       body: JSON.stringify(payload),
     }),
+  seedKnowledge: () => request("/api/knowledge/seed", { method: "POST" }),
   searchKnowledge: (query) =>
     request(`/api/knowledge/search?q=${encodeURIComponent(query)}`),
 };

@@ -4,12 +4,13 @@ from fastapi import FastAPI
 from fastapi.middleware.cors import CORSMiddleware
 import psycopg
 
+from app.api.auth_routes import auth_router
 from app.api.routes import router as api_router
 from app.config import get_settings
 from app.llm import get_llm_status
 
 settings = get_settings()
-app = FastAPI(title=settings.app_name, version="0.5.0")
+app = FastAPI(title=settings.app_name, version="0.6.0")
 app.add_middleware(
     CORSMiddleware,
     allow_origins=settings.cors_origin_list(),
@@ -20,6 +21,7 @@ app.add_middleware(
     allow_methods=["*"],
     allow_headers=["*"],
 )
+app.include_router(auth_router)
 app.include_router(api_router)
 
 
@@ -39,7 +41,7 @@ def health_check(check_db: bool = False) -> dict:
 
     payload: dict = {
         "status": "ok",
-        "phase": "phase-5",
+        "phase": "phase-6-auth",
         "env": settings.app_env,
         "database_url": settings.masked_database_url(),
     }

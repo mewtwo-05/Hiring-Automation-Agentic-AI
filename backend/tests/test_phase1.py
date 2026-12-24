@@ -4,11 +4,12 @@ from fastapi.testclient import TestClient
 import pytest
 
 from app.api.routes import get_repository
+from app.auth.security import get_current_user
 from app.db.repository import InMemoryHiringRepository
 from app.db.schema import get_schema_statements
 from app.guardrails.pii import detect_biased_jd_terms, redact_pii
 from app.main import app
-from app.models.hiring import CandidateApplicationInput, HiringRequestInput
+from app.models.hiring import CandidateApplicationInput, HiringRequestInput, RequisitionStatus, UserPublic, UserRole
 from app.rag.knowledge import query_knowledge, seed_knowledge_base
 from app.tools.hiring_tools import HiringToolkit, build_langchain_tools
 
@@ -108,7 +109,12 @@ def test_toolkit_and_langchain_tools_end_to_end() -> None:
 
 def test_phase1_fastapi_routes_with_repo_override() -> None:
     repo = InMemoryHiringRepository()
+    hr_user = UserPublic(user_id="usr_hr", email="hr@company.local", full_name="HR Admin", role=UserRole.HR_ADMIN)
+    cand_user = UserPublic(user_id="usr_cand", email="rohan@example.com", full_name="Rohan", role=UserRole.CANDIDATE)
+    active_user = [hr_user]
+
     app.dependency_overrides[get_repository] = lambda: repo
+    app.dependency_overrides[get_current_user] = lambda: active_user[0]
     client = TestClient(app)
 
     try:
@@ -127,7 +133,9 @@ def test_phase1_fastapi_routes_with_repo_override() -> None:
         )
         assert req_resp.status_code == 200
         req_id = req_resp.json()["req_id"]
+        repo.update_requisition(req_id, status=RequisitionStatus.POSTED.value)
 
+        active_user[0] = cand_user
         apply_resp = client.post(
             f"/api/requisitions/{req_id}/apply",
             json={
@@ -140,6 +148,7 @@ def test_phase1_fastapi_routes_with_repo_override() -> None:
         assert apply_resp.status_code == 200
         assert "rohan@example.com" not in apply_resp.json()["redacted_resume_preview"]
 
+        active_user[0] = hr_user
         detail = client.get(f"/api/requisitions/{req_id}")
         assert detail.status_code == 200
         assert len(detail.json()["candidates"]) == 1

@@ -7,8 +7,7 @@ import {
   FastForward,
   UserCheck,
   UserX,
-  FileSignature,
-  DollarSign,
+  Clock,
   ShieldAlert,
   Sparkles,
 } from "lucide-react";
@@ -16,29 +15,24 @@ import {
 export default function ActionGatePanel({
   requisition,
   workflow,
+  userRole,
   busy,
   onJdApproval,
   onFastForward,
   onInterviewDecision,
-  onOfferResponse,
   onRenegotiateApproval,
-  onSwitchToPortal,
 }) {
   const interrupt = workflow?.pending_interrupt;
   const gate = interrupt?.gate || null;
   const status = requisition?.status;
+  const isHrAdmin = userRole === "HR_ADMIN";
 
   const [feedback, setFeedback] = useState("");
-  const [counterSalary, setCounterSalary] = useState("");
   const [finalSalary, setFinalSalary] = useState("");
   const [finalBonus, setFinalBonus] = useState("10");
 
   useEffect(() => {
     setFeedback("");
-    if (gate === "offer_response") {
-      const base = Number(interrupt?.offer_terms?.salary || 100000);
-      setCounterSalary(String(base + 12000));
-    }
     if (gate === "renegotiate_approval") {
       setFinalSalary(String(interrupt?.recommended_salary || ""));
       setFinalBonus(String(interrupt?.recommended_bonus_pct ?? 10));
@@ -55,7 +49,7 @@ export default function ActionGatePanel({
           <div>
             <h3 className="text-sm font-semibold text-emerald-950">Hire Completed &amp; Onboarding Triggered</h3>
             <p className="text-xs text-emerald-800 mt-1">
-              Welcome packet, IT provisioning tasks, and compliance audit trail are saved in PostgreSQL. Check the Agent Trace &amp; Inbox tab.
+              Welcome packet, IT provisioning tasks, and compliance audit trail are saved in PostgreSQL.
             </p>
           </div>
         </div>
@@ -165,16 +159,12 @@ export default function ActionGatePanel({
           </span>
         </div>
         <p className="text-xs text-slate-700">
-          Submit test candidate resumes in the <strong>Candidate Portal</strong> tab first, then fast-forward this timer to trigger the Sourcing &amp; Triage AI Agent.
+          Job is live on <strong>Open Jobs</strong> for candidates to apply.{" "}
+          {isHrAdmin
+            ? "As HR Admin, you can fast-forward this timer to run the Sourcing & Triage AI Agent now."
+            : "HR Operations manages durable timer overrides and sourcing checks."}
         </p>
-        <div className="flex flex-wrap items-center gap-2">
-          <button
-            type="button"
-            onClick={onSwitchToPortal}
-            className="px-3.5 py-2 rounded-lg border border-sky-300 bg-white text-sky-800 text-xs font-semibold hover:bg-sky-100"
-          >
-            Open Candidate Portal
-          </button>
+        {isHrAdmin && (
           <button
             disabled={busy}
             onClick={onFastForward}
@@ -183,7 +173,7 @@ export default function ActionGatePanel({
             <FastForward className="w-4 h-4" />
             {busy ? "Running Triage Agent..." : `Fast-Forward ${is7d ? "7 Days" : "48 Hours"}`}
           </button>
-        </div>
+        )}
       </div>
     );
   }
@@ -248,98 +238,46 @@ export default function ActionGatePanel({
 
   if (gate === "offer_response") {
     const terms = interrupt.offer_terms || {};
-    const canRenegotiate = (interrupt.negotiation_rounds_used ?? 0) < (interrupt.max_negotiation_rounds ?? 2);
     return (
-      <div className="bg-violet-50 border border-violet-300 rounded-xl p-4 space-y-3">
+      <div className="bg-violet-50 border border-violet-300 rounded-xl p-4 space-y-2.5">
         <div className="flex flex-wrap items-center justify-between gap-2">
           <div className="flex items-center gap-2">
-            <FileSignature className="w-4 h-4 text-violet-700" />
+            <Clock className="w-4 h-4 text-violet-700" />
             <h3 className="text-sm font-semibold text-slate-900">
-              Candidate e-Sign Gate: Offer Round #{interrupt.offer_round}
+              Awaiting Candidate Response: Offer Round #{interrupt.offer_round}
             </h3>
           </div>
           <span className="text-xs font-medium px-2 py-0.5 rounded bg-violet-100 text-violet-900">
             Renegotiations used: {interrupt.negotiation_rounds_used}/{interrupt.max_negotiation_rounds}
           </span>
         </div>
-
-        <div className="grid grid-cols-1 sm:grid-cols-3 gap-2 text-xs bg-white border border-violet-200 rounded-lg p-3">
-          <div>
-            <span className="text-slate-500 block">Offered Base Salary</span>
-            <span className="font-semibold text-slate-900 text-sm">${Number(terms.salary || 0).toLocaleString()}</span>
-          </div>
-          <div>
-            <span className="text-slate-500 block">Target Bonus</span>
-            <span className="font-semibold text-slate-900 text-sm">{terms.bonus_pct ?? 10}%</span>
-          </div>
-          <div>
-            <span className="text-slate-500 block">Proposed Start Date</span>
-            <span className="font-semibold text-slate-900 text-sm">{terms.start_date}</span>
-          </div>
-        </div>
-
-        <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
-          <label className="text-xs space-y-1">
-            <span className="text-slate-600 font-medium">Counter-Offer Salary (if renegotiating)</span>
-            <input
-              type="number"
-              value={counterSalary}
-              onChange={(e) => setCounterSalary(e.target.value)}
-              className="w-full px-3 py-1.5 border border-slate-300 rounded-lg bg-white text-xs"
-            />
-          </label>
-          <label className="text-xs space-y-1">
-            <span className="text-slate-600 font-medium">Candidate Notes</span>
-            <input
-              value={feedback}
-              onChange={(e) => setFeedback(e.target.value)}
-              placeholder="Optional note from candidate..."
-              className="w-full px-3 py-1.5 border border-slate-300 rounded-lg bg-white text-xs"
-            />
-          </label>
-        </div>
-
-        <div className="flex flex-wrap items-center gap-2">
-          <button
-            disabled={busy}
-            onClick={() => onOfferResponse({ response: "accepted", notes: feedback || "Accepted offer!" })}
-            className="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-lg bg-emerald-600 text-white text-xs font-semibold hover:bg-emerald-700 disabled:opacity-50"
-          >
-            <CheckCircle className="w-4 h-4" />
-            Accept Offer &amp; Onboard
-          </button>
-          <button
-            disabled={busy}
-            onClick={() =>
-              onOfferResponse({
-                response: "renegotiate",
-                counter_salary: Number(counterSalary) || undefined,
-                notes: feedback || "Requesting compensation adjustment",
-              })
-            }
-            className="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-lg bg-amber-600 text-white text-xs font-semibold hover:bg-amber-700 disabled:opacity-50"
-          >
-            <DollarSign className="w-4 h-4" />
-            {canRenegotiate ? "Renegotiate Counter-Offer" : "Renegotiate (Hits Cap -> Close)"}
-          </button>
-          <button
-            disabled={busy}
-            onClick={() => onOfferResponse({ response: "declined", notes: feedback || "Declined offer" })}
-            className="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-lg border border-rose-300 bg-white text-rose-700 text-xs font-semibold hover:bg-rose-50 disabled:opacity-50"
-          >
-            Decline Offer
-          </button>
-        </div>
+        <p className="text-xs text-slate-700">
+          Offer (${Number(terms.salary || 0).toLocaleString()} + {terms.bonus_pct ?? 10}% bonus, start {terms.start_date}) was sent to the candidate. Only the authenticated candidate can accept, counter, or decline inside <strong>My Applications</strong>.
+        </p>
       </div>
     );
   }
 
   if (gate === "renegotiate_approval") {
+    if (!isHrAdmin) {
+      return (
+        <div className="bg-amber-50 border border-amber-300 rounded-xl p-4 flex items-start gap-3">
+          <Clock className="w-5 h-5 text-amber-700 mt-0.5 shrink-0" />
+          <div>
+            <h3 className="text-sm font-semibold text-slate-900">Awaiting HR Compensation Review</h3>
+            <p className="text-xs text-slate-700 mt-1">
+              Candidate counter-offered ${Number(interrupt.candidate_counter_salary || 0).toLocaleString()}. HR Operations (`HR_ADMIN`) must review and approve revised terms within band.
+            </p>
+          </div>
+        </div>
+      );
+    }
+
     return (
       <div className="bg-amber-50 border border-amber-300 rounded-xl p-4 space-y-3">
         <div className="flex flex-wrap items-center justify-between gap-2">
           <h3 className="text-sm font-semibold text-slate-900">
-            HITL Gate: HR Compensation Review
+            HITL Gate (HR Admin): Compensation Review
           </h3>
           <span className="text-xs font-medium px-2 py-0.5 rounded bg-amber-100 text-amber-900">
             Band: ${Number(interrupt.salary_min || 0).toLocaleString()} – ${Number(interrupt.salary_max || 0).toLocaleString()}

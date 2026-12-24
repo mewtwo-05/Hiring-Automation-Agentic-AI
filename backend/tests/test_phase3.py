@@ -15,9 +15,10 @@ from app.agents.sourcing_triage import (
     SourcingTriageAgent,
 )
 from app.api.routes import get_repository, get_workflow_service
+from app.auth.security import get_current_user
 from app.db.repository import InMemoryHiringRepository
 from app.main import app
-from app.models.hiring import CandidateApplicationInput, HiringRequestInput, RequisitionStatus
+from app.models.hiring import CandidateApplicationInput, HiringRequestInput, RequisitionStatus, UserPublic, UserRole
 from app.rag.knowledge import seed_knowledge_base
 from app.tools.hiring_tools import HiringToolkit
 from app.workflows.service import HiringWorkflowService
@@ -181,8 +182,13 @@ def test_phase3_max_jd_modifications_escalates_to_hr() -> None:
 
 def test_phase3_fastapi_apply_and_shortlist_handoff() -> None:
     repo, _, service, _ = _make_phase3_service()
+    hr_user = UserPublic(user_id="usr_hr", email="hr@company.local", full_name="HR Admin", role=UserRole.HR_ADMIN)
+    cand_user = UserPublic(user_id="usr_cand", email="cand@example.com", full_name="Cand", role=UserRole.CANDIDATE)
+    active_user = [hr_user]
+
     app.dependency_overrides[get_repository] = lambda: repo
     app.dependency_overrides[get_workflow_service] = lambda: service
+    app.dependency_overrides[get_current_user] = lambda: active_user[0]
     client = TestClient(app)
 
     try:
@@ -190,6 +196,7 @@ def test_phase3_fastapi_apply_and_shortlist_handoff() -> None:
         req_id = start.json()["requisition"]["req_id"]
         client.post(f"/api/workflows/{req_id}/jd-approval", json={"approved": True})
 
+        active_user[0] = cand_user
         for idx in range(2):
             resp = client.post(
                 f"/api/requisitions/{req_id}/apply",
@@ -202,6 +209,7 @@ def test_phase3_fastapi_apply_and_shortlist_handoff() -> None:
             )
             assert resp.status_code == 200
 
+        active_user[0] = hr_user
         ff = client.post(f"/api/workflows/{req_id}/timer/fast-forward")
         assert ff.status_code == 200
         assert ff.json()["requisition"]["status"] == "INTERVIEWING"

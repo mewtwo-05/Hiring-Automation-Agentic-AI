@@ -77,6 +77,7 @@ class HiringWorkflowService:
         expected_nodes: Iterable[str],
         gate_label: str,
         resume_payload: dict[str, Any],
+        actor: str | None = None,
     ) -> dict[str, Any]:
         req = self.repo.get_requisition(req_id)
         if not req:
@@ -84,6 +85,9 @@ class HiringWorkflowService:
 
         expected = set(expected_nodes)
         config = {"configurable": {"thread_id": req["thread_id"]}}
+        payload = dict(resume_payload)
+        if actor:
+            payload["_actor"] = actor
 
         def _resume(graph: Any) -> dict[str, Any]:
             snapshot = graph.get_state(config)
@@ -92,7 +96,7 @@ class HiringWorkflowService:
                 raise ValueError(
                     f"Requisition '{req_id}' is not paused at {gate_label} (next={snapshot.next})."
                 )
-            graph.invoke(Command(resume=resume_payload), config=config)
+            graph.invoke(Command(resume=payload), config=config)
             return _extract_interrupt_state(graph, config)
 
         wf_state = self._run_with_graph(_resume)
@@ -101,9 +105,14 @@ class HiringWorkflowService:
             "workflow": wf_state,
         }
 
-    def start_workflow(self, payload: HiringRequestInput) -> dict[str, Any]:
+    def start_workflow(
+        self,
+        payload: HiringRequestInput,
+        created_by_user_id: str | None = None,
+        actor: str | None = None,
+    ) -> dict[str, Any]:
         """Create a hiring requisition and run until the first HITL interrupt (JD approval)."""
-        req = self.repo.create_requisition(payload)
+        req = self.repo.create_requisition(payload, created_by_user_id=created_by_user_id)
         req_id = req["req_id"]
         thread_id = req["thread_id"]
 
@@ -111,7 +120,7 @@ class HiringWorkflowService:
             req_id,
             AuditEntry(
                 node="hiring_request",
-                actor=f"human:{payload.hiring_manager_email}",
+                actor=actor or f"human:{payload.hiring_manager_email}",
                 action="created_requisition",
                 details={"title": payload.title, "seniority": payload.seniority},
             ),
@@ -147,6 +156,7 @@ class HiringWorkflowService:
         approved: bool,
         feedback: str = "",
         cancel: bool = False,
+        actor: str | None = None,
     ) -> dict[str, Any]:
         """Resume the JD Approved? HITL gate with manager decision."""
         return self._resume_gate(
@@ -154,15 +164,17 @@ class HiringWorkflowService:
             expected_nodes=("jd_approval_gate",),
             gate_label="jd_approval_gate",
             resume_payload={"approved": approved, "feedback": feedback, "cancel": cancel},
+            actor=actor,
         )
 
-    def fast_forward_timer(self, req_id: str) -> dict[str, Any]:
+    def fast_forward_timer(self, req_id: str, actor: str | None = None) -> dict[str, Any]:
         """Simulate durable timer expiration (Wait 7 Days or Wait 48 Hours) for demos and tests."""
         return self._resume_gate(
             req_id=req_id,
             expected_nodes=TIMER_NODES,
             gate_label="a timer",
             resume_payload={"action": "timer_expired", "fast_forwarded": True},
+            actor=actor,
         )
 
     def submit_interview_decision(
@@ -170,6 +182,7 @@ class HiringWorkflowService:
         req_id: str,
         selected: bool,
         feedback: str = "",
+        actor: str | None = None,
     ) -> dict[str, Any]:
         """Resume conduct_interview_gate with the interview panel's hire/reject decision."""
         return self._resume_gate(
@@ -177,6 +190,7 @@ class HiringWorkflowService:
             expected_nodes=("conduct_interview_gate",),
             gate_label="conduct_interview_gate",
             resume_payload={"selected": selected, "feedback": feedback},
+            actor=actor,
         )
 
     def submit_offer_response(
@@ -185,6 +199,7 @@ class HiringWorkflowService:
         response: Literal["accepted", "renegotiate", "declined"],
         counter_salary: int | None = None,
         notes: str = "",
+        actor: str | None = None,
     ) -> dict[str, Any]:
         """Resume offer_response_gate with the candidate's e-Sign / counter-offer response."""
         return self._resume_gate(
@@ -196,6 +211,7 @@ class HiringWorkflowService:
                 "counter_salary": counter_salary,
                 "notes": notes,
             },
+            actor=actor,
         )
 
     def submit_renegotiation_decision(
@@ -206,6 +222,7 @@ class HiringWorkflowService:
         final_bonus_pct: float | None = None,
         notes: str = "",
         cancel: bool = False,
+        actor: str | None = None,
     ) -> dict[str, Any]:
         """Resume renegotiate HR approval interrupt with approved or declined terms."""
         return self._resume_gate(
@@ -219,6 +236,7 @@ class HiringWorkflowService:
                 "notes": notes,
                 "cancel": cancel,
             },
+            actor=actor,
         )
 
     def get_workflow_snapshot(self, req_id: str) -> dict[str, Any]:

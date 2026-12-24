@@ -36,6 +36,9 @@ class Settings(BaseSettings):
 
     database_url: str = "postgresql://hiring_user:hiring_pass@localhost:5432/hiring_automation"
     cors_origins: str = "http://localhost:3000,http://127.0.0.1:3000"
+    jwt_secret_key: str = "dev-only-change-me-in-prod-hiring-secret-key-32bytes"
+    jwt_algorithm: str = "HS256"
+    jwt_expire_minutes: int = 480
 
     def cors_origin_list(self) -> list[str]:
         """Parse comma-separated CORS origins."""

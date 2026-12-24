@@ -18,6 +18,7 @@ from app.models.hiring import (
     InboxMessage,
     KnowledgeDoc,
     RequisitionStatus,
+    UserRole,
 )
 
 
@@ -37,17 +38,31 @@ def _vector_literal(vec: list[float]) -> str:
 class HiringRepository(Protocol):
     """Persistence contract shared by Postgres and in-memory stores."""
 
-    def create_requisition(self, req: HiringRequestInput, req_id: str | None = None) -> dict[str, Any]: ...
+    def create_user(
+        self, email: str, password_hash: str, full_name: str, role: UserRole | str, user_id: str | None = None
+    ) -> dict[str, Any]: ...
+    def get_user_by_email(self, email: str) -> dict[str, Any] | None: ...
+    def get_user_by_id(self, user_id: str) -> dict[str, Any] | None: ...
+    def create_requisition(
+        self, req: HiringRequestInput, req_id: str | None = None, created_by_user_id: str | None = None
+    ) -> dict[str, Any]: ...
     def get_requisition(self, req_id: str) -> dict[str, Any] | None: ...
-    def list_requisitions(self) -> list[dict[str, Any]]: ...
+    def list_requisitions(self, created_by_user_id: str | None = None) -> list[dict[str, Any]]: ...
+    def list_open_jobs(self) -> list[dict[str, Any]]: ...
     def update_requisition(self, req_id: str, **fields: Any) -> dict[str, Any] | None: ...
     def add_jd_version(
         self, req_id: str, version: int, jd_json: dict[str, Any], approval_status: str | None = None, feedback: str = ""
     ) -> None: ...
     def add_candidate(
-        self, req_id: str, payload: CandidateApplicationInput, redacted_resume: str, candidate_id: str | None = None
+        self,
+        req_id: str,
+        payload: CandidateApplicationInput,
+        redacted_resume: str,
+        candidate_id: str | None = None,
+        user_id: str | None = None,
     ) -> CandidateRecord: ...
     def list_candidates(self, req_id: str) -> list[CandidateRecord]: ...
+    def list_candidates_for_user(self, user_id: str) -> list[CandidateRecord]: ...
     def get_candidate(self, candidate_id: str) -> CandidateRecord | None: ...
     def update_candidate(self, candidate_id: str, **fields: Any) -> CandidateRecord | None: ...
     def add_inbox_message(self, msg: InboxMessage) -> InboxMessage: ...
@@ -64,6 +79,7 @@ class InMemoryHiringRepository:
     """Fast in-memory repository for unit tests and zero-DB dry runs."""
 
     def __init__(self) -> None:
+        self.users: dict[str, dict[str, Any]] = {}
         self.requisitions: dict[str, dict[str, Any]] = {}
         self.jd_versions: list[dict[str, Any]] = []
         self.candidates: dict[str, CandidateRecord] = {}
@@ -71,12 +87,44 @@ class InMemoryHiringRepository:
         self.audit_logs: list[dict[str, Any]] = []
         self.knowledge_docs: dict[str, tuple[KnowledgeDoc, list[float]]] = {}
 
-    def create_requisition(self, req: HiringRequestInput, req_id: str | None = None) -> dict[str, Any]:
+    def create_user(
+        self, email: str, password_hash: str, full_name: str, role: UserRole | str, user_id: str | None = None
+    ) -> dict[str, Any]:
+        norm_email = email.strip().lower()
+        if self.get_user_by_email(norm_email):
+            raise ValueError(f"Email '{norm_email}' is already registered")
+        uid = user_id or f"usr_{uuid4().hex[:8]}"
+        role_val = role.value if isinstance(role, UserRole) else str(role)
+        rec = {
+            "user_id": uid,
+            "email": norm_email,
+            "password_hash": password_hash,
+            "full_name": full_name.strip(),
+            "role": role_val,
+            "created_at": datetime.now(timezone.utc).isoformat(),
+        }
+        self.users[uid] = rec
+        return rec
+
+    def get_user_by_email(self, email: str) -> dict[str, Any] | None:
+        norm = email.strip().lower()
+        for u in self.users.values():
+            if u["email"] == norm:
+                return u
+        return None
+
+    def get_user_by_id(self, user_id: str) -> dict[str, Any] | None:
+        return self.users.get(user_id)
+
+    def create_requisition(
+        self, req: HiringRequestInput, req_id: str | None = None, created_by_user_id: str | None = None
+    ) -> dict[str, Any]:
         rid = req_id or f"req_{uuid4().hex[:8]}"
         now = datetime.now(timezone.utc)
         record = {
             "req_id": rid,
             "thread_id": f"thread_{rid}",
+            "created_by_user_id": created_by_user_id,
             "title": req.title,
             "department": req.department,
             "seniority": req.seniority,
@@ -96,8 +144,33 @@ class InMemoryHiringRepository:
     def get_requisition(self, req_id: str) -> dict[str, Any] | None:
         return self.requisitions.get(req_id)
 
-    def list_requisitions(self) -> list[dict[str, Any]]:
-        return list(self.requisitions.values())
+    def list_requisitions(self, created_by_user_id: str | None = None) -> list[dict[str, Any]]:
+        rows = list(self.requisitions.values())
+        if created_by_user_id:
+            rows = [r for r in rows if r.get("created_by_user_id") == created_by_user_id]
+        return rows
+
+    def list_open_jobs(self) -> list[dict[str, Any]]:
+        open_statuses = {
+            RequisitionStatus.POSTED.value,
+            RequisitionStatus.WAITING_SOURCING.value,
+            RequisitionStatus.MONITORING.value,
+        }
+        return [
+            {
+                "req_id": r["req_id"],
+                "title": r["title"],
+                "department": r["department"],
+                "seniority": r["seniority"],
+                "status": r["status"],
+                "location": (r.get("request_json") or {}).get("location", ""),
+                "work_mode": (r.get("request_json") or {}).get("work_mode", ""),
+                "jd": r.get("current_jd_json"),
+                "posting_urls": r.get("posting_urls", []),
+            }
+            for r in self.requisitions.values()
+            if r.get("status") in open_statuses and r.get("current_jd_json")
+        ]
 
     def update_requisition(self, req_id: str, **fields: Any) -> dict[str, Any] | None:
         rec = self.requisitions.get(req_id)
@@ -127,12 +200,18 @@ class InMemoryHiringRepository:
         )
 
     def add_candidate(
-        self, req_id: str, payload: CandidateApplicationInput, redacted_resume: str, candidate_id: str | None = None
+        self,
+        req_id: str,
+        payload: CandidateApplicationInput,
+        redacted_resume: str,
+        candidate_id: str | None = None,
+        user_id: str | None = None,
     ) -> CandidateRecord:
         cid = candidate_id or f"cand_{uuid4().hex[:8]}"
         rec = CandidateRecord(
             candidate_id=cid,
             req_id=req_id,
+            user_id=user_id,
             name=payload.name,
             email=payload.email,
             phone=payload.phone,
@@ -146,6 +225,9 @@ class InMemoryHiringRepository:
 
     def list_candidates(self, req_id: str) -> list[CandidateRecord]:
         return [c for c in self.candidates.values() if c.req_id == req_id]
+
+    def list_candidates_for_user(self, user_id: str) -> list[CandidateRecord]:
+        return [c for c in self.candidates.values() if c.user_id == user_id]
 
     def get_candidate(self, candidate_id: str) -> CandidateRecord | None:
         return self.candidates.get(candidate_id)
@@ -216,21 +298,56 @@ class PostgresHiringRepository:
     def _connect(self) -> psycopg.Connection[Any]:
         return psycopg.connect(self.database_url, row_factory=dict_row, autocommit=True)
 
-    def create_requisition(self, req: HiringRequestInput, req_id: str | None = None) -> dict[str, Any]:
+    def create_user(
+        self, email: str, password_hash: str, full_name: str, role: UserRole | str, user_id: str | None = None
+    ) -> dict[str, Any]:
+        norm_email = email.strip().lower()
+        if self.get_user_by_email(norm_email):
+            raise ValueError(f"Email '{norm_email}' is already registered")
+        uid = user_id or f"usr_{uuid4().hex[:8]}"
+        role_val = role.value if isinstance(role, UserRole) else str(role)
+        with self._connect() as conn:
+            row = conn.execute(
+                """
+                INSERT INTO users (user_id, email, password_hash, full_name, role)
+                VALUES (%s, %s, %s, %s, %s)
+                RETURNING *
+                """,
+                (uid, norm_email, password_hash, full_name.strip(), role_val),
+            ).fetchone()
+            assert row is not None
+            return dict(row)
+
+    def get_user_by_email(self, email: str) -> dict[str, Any] | None:
+        with self._connect() as conn:
+            row = conn.execute(
+                "SELECT * FROM users WHERE email = %s", (email.strip().lower(),)
+            ).fetchone()
+            return dict(row) if row else None
+
+    def get_user_by_id(self, user_id: str) -> dict[str, Any] | None:
+        with self._connect() as conn:
+            row = conn.execute("SELECT * FROM users WHERE user_id = %s", (user_id,)).fetchone()
+            return dict(row) if row else None
+
+    def create_requisition(
+        self, req: HiringRequestInput, req_id: str | None = None, created_by_user_id: str | None = None
+    ) -> dict[str, Any]:
         rid = req_id or f"req_{uuid4().hex[:8]}"
         thread_id = f"thread_{rid}"
         with self._connect() as conn:
             row = conn.execute(
                 """
                 INSERT INTO requisitions (
-                    req_id, thread_id, title, department, seniority, status, request_json
+                    req_id, thread_id, created_by_user_id, title, department, seniority, status, request_json
                 )
-                VALUES (%s, %s, %s, %s, %s, %s, %s)
+                VALUES (%s, %s, %s, %s, %s, %s, %s, %s)
                 RETURNING *
                 """,
                 (
                     rid,
                     thread_id,
+                    created_by_user_id,
                     req.title,
                     req.department,
                     req.seniority,
@@ -246,10 +363,42 @@ class PostgresHiringRepository:
             row = conn.execute("SELECT * FROM requisitions WHERE req_id = %s", (req_id,)).fetchone()
             return dict(row) if row else None
 
-    def list_requisitions(self) -> list[dict[str, Any]]:
+    def list_requisitions(self, created_by_user_id: str | None = None) -> list[dict[str, Any]]:
         with self._connect() as conn:
-            rows = conn.execute("SELECT * FROM requisitions ORDER BY created_at DESC").fetchall()
+            if created_by_user_id:
+                rows = conn.execute(
+                    "SELECT * FROM requisitions WHERE created_by_user_id = %s ORDER BY created_at DESC",
+                    (created_by_user_id,),
+                ).fetchall()
+            else:
+                rows = conn.execute("SELECT * FROM requisitions ORDER BY created_at DESC").fetchall()
             return [dict(r) for r in rows]
+
+    def list_open_jobs(self) -> list[dict[str, Any]]:
+        with self._connect() as conn:
+            rows = conn.execute(
+                """
+                SELECT req_id, title, department, seniority, status, request_json, current_jd_json, posting_urls
+                FROM requisitions
+                WHERE status IN ('POSTED', 'WAITING_SOURCING', 'MONITORING')
+                  AND current_jd_json IS NOT NULL
+                ORDER BY updated_at DESC
+                """
+            ).fetchall()
+            return [
+                {
+                    "req_id": r["req_id"],
+                    "title": r["title"],
+                    "department": r["department"],
+                    "seniority": r["seniority"],
+                    "status": r["status"],
+                    "location": (r.get("request_json") or {}).get("location", ""),
+                    "work_mode": (r.get("request_json") or {}).get("work_mode", ""),
+                    "jd": r["current_jd_json"],
+                    "posting_urls": r.get("posting_urls") or [],
+                }
+                for r in rows
+            ]
 
     def update_requisition(self, req_id: str, **fields: Any) -> dict[str, Any] | None:
         if not fields:
@@ -294,22 +443,28 @@ class PostgresHiringRepository:
             )
 
     def add_candidate(
-        self, req_id: str, payload: CandidateApplicationInput, redacted_resume: str, candidate_id: str | None = None
+        self,
+        req_id: str,
+        payload: CandidateApplicationInput,
+        redacted_resume: str,
+        candidate_id: str | None = None,
+        user_id: str | None = None,
     ) -> CandidateRecord:
         cid = candidate_id or f"cand_{uuid4().hex[:8]}"
         with self._connect() as conn:
             row = conn.execute(
                 """
                 INSERT INTO candidates (
-                    candidate_id, req_id, name, email, phone, resume_text,
+                    candidate_id, req_id, user_id, name, email, phone, resume_text,
                     redacted_resume, years_experience, stage
                 )
-                VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s)
+                VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s)
                 RETURNING *
                 """,
                 (
                     cid,
                     req_id,
+                    user_id,
                     payload.name,
                     payload.email,
                     payload.phone,
@@ -326,6 +481,13 @@ class PostgresHiringRepository:
         with self._connect() as conn:
             rows = conn.execute(
                 "SELECT * FROM candidates WHERE req_id = %s ORDER BY created_at ASC", (req_id,)
+            ).fetchall()
+            return [CandidateRecord(**r) for r in rows]
+
+    def list_candidates_for_user(self, user_id: str) -> list[CandidateRecord]:
+        with self._connect() as conn:
+            rows = conn.execute(
+                "SELECT * FROM candidates WHERE user_id = %s ORDER BY created_at DESC", (user_id,)
             ).fetchall()
             return [CandidateRecord(**r) for r in rows]
 
